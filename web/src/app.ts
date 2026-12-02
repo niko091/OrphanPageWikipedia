@@ -1,4 +1,4 @@
-import {createExplorer, DEFAULT_CARD_ORDER, readVoteReceipt, submitCardVote, validStars} from './explorer.js';
+import {createExplorer, DEFAULT_CARD_ORDER, readVoteReceipt, submitCardVote} from './explorer.js';
 import type {VoteReceipt} from './explorer.js';
 import {wikimediaAPI} from './wikimedia.js';
 import {configureProfile,clearProfileCache,recentWikipediaEdits,readProfileTopics} from './profile.js';
@@ -83,7 +83,7 @@ interface GuestVote {
   dataset: string;
   title: string;
   receipt: VoteReceipt;
-  stars: number;
+  positive: boolean;
   view: {order: string; search: string; category: string; offset: number; filters: boolean[]};
 }
 let guestRating: {vote: GuestVote | null; opener: HTMLButtonElement; reset: () => void} | null=null;
@@ -113,18 +113,18 @@ function takeGuestVote(): GuestVote | null {
     const view=isRecord(draft)?draft.view:null;
     if(!isRecord(draft)||draft.marker!==marker||typeof draft.expires!=='number'||draft.expires<Date.now()||
       typeof draft.dataset!=='string'||
-      typeof draft.title!=='string'||!validStars(draft.stars)||!isRecord(view)||
+      typeof draft.title!=='string'||typeof draft.positive!=='boolean'||!isRecord(view)||
       typeof view.order!=='string'||typeof view.search!=='string'||typeof view.category!=='string'||
       typeof view.offset!=='number'||!Array.isArray(view.filters)||view.filters.length!==targetFilterIds.length)return null;
     const receipt=readVoteReceipt(draft.receipt);
     const filters=view.filters.map((value: unknown)=>value===true);
-    return receipt?{dataset:draft.dataset,title:draft.title,stars:draft.stars,receipt,
+    return receipt?{dataset:draft.dataset,title:draft.title,positive:draft.positive,receipt,
       view:{order:view.order,search:view.search,category:view.category,offset:view.offset,filters}}:null;
   } catch {return null;}
 }
 async function finishGuestVote(vote: GuestVote) {
   try {
-    await submitCardVote(vote.receipt,vote.stars);
+    await submitCardVote(vote.receipt,vote.positive);
     setVoteNotice('Voto salvato.');
   } catch(error) {setVoteNotice(voteError(error));}
 }
@@ -448,29 +448,48 @@ function hiddenSuggestedLink(page: PageObservation,candidate: Candidate): boolea
 }
 function orphanRating(page: PageObservation) {
   const key=pageKey(page),vote=explorer.cardVote(key);
-  let preview: number | null=null,watched: Promise<void> | undefined;
-  const selected=()=>authUsername?(vote?.pendingStars===undefined?vote?.stars:vote.pendingStars):preview;
-  const group=element('div',null,'candidate-rating');
+  let preview: boolean | null=null,watched: Promise<void> | undefined;
+  const selected=()=>authUsername?(vote?.pendingVote===undefined?vote?.positive:vote.pendingVote):preview;
+  const group=element('div',null,'candidate-rating review-tooltip-anchor');
+  const tooltip=element('span',t('Vota se questa pagina è pertinente alla selezione'),'review-tooltip');
   const status=element('p',null,'candidate-rating-status');
   const label=t('Vota {title}',{title:page.title});
   const reason=!authUsername?'Accedi con Wikimedia per votare.':!vote?'Votazione non disponibile.':'';
   group.setAttribute('role','group');
   group.setAttribute('aria-label',reason?label+'. '+t(reason):label);
-  if(reason)group.title=t(reason);
+  tooltip.id=`candidate-vote-help-${key}`;
+  tooltip.setAttribute('role','tooltip');
+  const showTooltip=()=>{
+    tooltip.hidden=false;
+    const {top,bottom}=group.getBoundingClientRect(),spaceBelow=window.innerHeight-bottom;
+    tooltip.toggleAttribute('data-above',tooltip.offsetHeight>spaceBelow&&top>spaceBelow);
+  };
+  group.addEventListener('pointerenter',showTooltip);
+  group.addEventListener('focusin',showTooltip);
   status.setAttribute('role','status');
-  const buttons=Array.from({length:5},(_,index)=>{
-    const stars=index+1;
-    const button=element('button',null,'candidate-star');
+  const options=[true,false];
+  const buttons=options.map(positive=>{
+    const button=element('button',null,'candidate-vote-button');
     button.type='button';
-    const description=t(stars===1?'1 stella':'{n} stelle',{n:number(stars)});
-    button.title=description;
-    button.setAttribute('aria-label',description);
+    const svgNS='http://www.w3.org/2000/svg';
+    const icon=document.createElementNS(svgNS,'svg'),outline=document.createElementNS(svgNS,'path');
+    for(const [attribute,value] of Object.entries({
+      'aria-hidden':'true',viewBox:'0 0 24 24',width:'22',height:'22',fill:'none',
+      stroke:'currentColor','stroke-width':'1.8','stroke-linecap':'round','stroke-linejoin':'round',
+    }))icon.setAttribute(attribute,value);
+    outline.setAttribute('d','M7 10H4a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3zm0 0 4.4-6.3a1.5 1.5 0 0 1 2.7.9V10h5a2 2 0 0 1 2 2.3l-1.2 7a2 2 0 0 1-2 1.7H7');
+    if(!positive)outline.setAttribute('transform','translate(0 24) scale(1 -1)');
+    icon.append(outline);
+    button.append(icon);
+    button.setAttribute('aria-label',t(positive?'Voto positivo':'Voto negativo'));
+    button.setAttribute('aria-describedby',tooltip.id);
     button.disabled=Boolean(authUsername&&!vote);
     button.addEventListener('click',()=>{
+      tooltip.hidden=true;
       setVoteNotice('');
       if(!authUsername) {
-        preview=stars;render();
-        showVoteLogin(vote?{dataset:datasetFile,title:page.title,receipt:vote.receipt,stars,view:{
+        preview=positive;render();
+        showVoteLogin(vote?{dataset:datasetFile,title:page.title,receipt:vote.receipt,positive,view:{
           order:$('candidate-sort')!.value,search:$('candidate-search')!.value,category:$('candidate-category')!.value,
           offset:explorer.cardOffset,filters:targetFilterIds.map(id=>Boolean($(id)?.checked))
         }}:null,button,()=>{
@@ -479,18 +498,16 @@ function orphanRating(page: PageObservation) {
         return;
       }
       if(!vote)return;
-      const saving=explorer.saveCardVote(key,vote,selected()===stars?null:stars);
+      const saving=explorer.saveCardVote(key,vote,selected()===positive?null:positive);
       if(saving)follow(saving);
     });
     return button;
   });
-  group.append(...buttons);
+  group.append(...buttons,tooltip);
   function render() {
     const active=selected();
     buttons.forEach((button,index)=>{
-      const stars=index+1;
-      button.textContent=stars<=(active??0)?'★':'☆';
-      button.setAttribute('aria-pressed',String(stars===active));
+      button.setAttribute('aria-pressed',String(options[index]===active));
     });
   }
   function follow(saving: Promise<void>) {
@@ -498,7 +515,7 @@ function orphanRating(page: PageObservation) {
     if(watched===saving)return;
     watched=saving;
     void saving.then(()=>{
-      status.textContent=t(vote?.stars===null?'Voto rimosso.':'Voto salvato.');render();
+      status.textContent=t(vote?.positive===null?'Voto rimosso.':'Voto salvato.');render();
     },error=>{
       status.textContent=t(voteError(error));render();
     });
@@ -507,7 +524,7 @@ function orphanRating(page: PageObservation) {
   return {group,status};
 }
 function disableOrphanRatings() {
-  for(const button of $('candidate-cards')?.querySelectorAll<HTMLButtonElement>('.candidate-star')??[])button.disabled=true;
+  for(const button of $('candidate-cards')?.querySelectorAll<HTMLButtonElement>('.candidate-vote-button')??[])button.disabled=true;
 }
 function candidateCards() {
   if(!deorphanizePage||$('dataset')!.value==='')return;

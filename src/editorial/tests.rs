@@ -484,16 +484,16 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
     };
     let origin = "https://example.toolforge.org";
     let guest = cards("", "candidates-desc", 16);
-    assert!(guest["stars"].is_null());
-    let guest_vote = json!({"stars":5,"receipt":guest["receipt"]});
+    assert!(guest["positive"].is_null());
+    let guest_vote = json!({"positive":false,"receipt":guest["receipt"]});
     assert_eq!(
         post("", origin, guest_vote.clone()).0,
         StatusCode::UNAUTHORIZED
     );
     assert!(!f.root.join("reviews.sqlite").exists());
     let first = cards(&alice, "candidates-desc", 16);
-    assert!(first["stars"].is_null());
-    let body = json!({"stars":5,"receipt":first["receipt"]});
+    assert!(first["positive"].is_null());
+    let body = json!({"positive":true,"receipt":first["receipt"]});
     assert_eq!(post("", origin, body.clone()).0, StatusCode::UNAUTHORIZED);
     assert_eq!(post(&bob, origin, body.clone()).0, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -501,7 +501,7 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
         StatusCode::FORBIDDEN
     );
     let mut forged = body.clone();
-    forged["stars"] = json!(6);
+    forged["positive"] = json!(1);
     assert_eq!(post(&alice, origin, forged).0, StatusCode::BAD_REQUEST);
     assert_eq!(
         post(&alice, origin, json!({"receipt":first["receipt"]})).0,
@@ -516,20 +516,19 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
     assert_eq!(post(&alice, origin, forged).0, StatusCode::BAD_REQUEST);
     assert_eq!(
         post(&alice, origin, guest_vote),
-        (StatusCode::OK, json!({"stars":5}))
+        (StatusCode::OK, json!({"positive":false}))
     );
-    assert!(cards(&bob, "candidates-desc", 16)["stars"].is_null());
+    assert!(cards(&bob, "candidates-desc", 16)["positive"].is_null());
     let renamed = sign_in(123, "Renamed editor");
     let next = cards(&renamed, "length-desc", 32);
-    assert_eq!(next["stars"], 5);
+    assert_eq!(next["positive"], false);
     assert_eq!(
         post(
             &renamed,
             origin,
-            json!({"stars":3,"receipt":next["receipt"]})
-        )
-        .0,
-        StatusCode::OK
+            json!({"positive":true,"receipt":next["receipt"]})
+        ),
+        (StatusCode::OK, json!({"positive":true}))
     );
 
     let db = rusqlite::Connection::open(f.root.join("reviews.sqlite")).unwrap();
@@ -537,13 +536,13 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
         .query_row("SELECT count(*) FROM orphan_votes", [], |r| r.get(0))
         .unwrap();
     assert_eq!(votes, 1);
-    let vote: (u64, String, u64, u8, String, String, String, u64, u64) = db.query_row(
-        "SELECT user_id,language,target_id,stars,voted_at,dataset,sort_order,list_page,page_position FROM orphan_votes",
+    let vote: (u64, String, u64, bool, String, String, String, u64, u64) = db.query_row(
+        "SELECT user_id,language,target_id,positive,voted_at,dataset,sort_order,list_page,page_position FROM orphan_votes",
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
     ).unwrap();
     assert_eq!(
         (vote.0, vote.1.as_str(), vote.2, vote.3),
-        (123, "vec", 2, 3)
+        (123, "vec", 2, true)
     );
     assert!(
         chrono::DateTime::parse_from_rfc3339(&vote.4)
@@ -561,7 +560,7 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
         post(
             &bob,
             origin,
-            json!({"stars":2,"receipt":bob_vote["receipt"]})
+            json!({"positive":false,"receipt":bob_vote["receipt"]})
         )
         .0,
         StatusCode::OK
@@ -570,12 +569,12 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
         post(
             &renamed,
             origin,
-            json!({"stars":null,"receipt":next["receipt"]})
+            json!({"positive":null,"receipt":next["receipt"]})
         ),
-        (StatusCode::OK, json!({"stars":null}))
+        (StatusCode::OK, json!({"positive":null}))
     );
-    assert!(cards(&renamed, "length-desc", 32)["stars"].is_null());
-    assert_eq!(cards(&bob, "candidates-desc", 16)["stars"], 2);
+    assert!(cards(&renamed, "length-desc", 32)["positive"].is_null());
+    assert_eq!(cards(&bob, "candidates-desc", 16)["positive"], false);
 }
 
 #[test]
@@ -925,6 +924,7 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
         .query_drop("DROP TABLE IF EXISTS orphan_votes")
         .unwrap();
     let mut votes = f.app.database.connect_votes().unwrap();
+    assert!(votes.votes(123, "vec", &[1]).unwrap().is_empty());
     let context = votes::VoteContext {
         dataset: "vec.json".into(),
         language: "vec".into(),
@@ -933,15 +933,24 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
         list_page: 2,
         page_position: 1,
     };
-    votes.save_vote(123, &context, 5).unwrap();
-    votes.save_vote(123, &context, 2).unwrap();
+    votes.save_vote(123, &context, false).unwrap();
     assert_eq!(
-        votes.votes(123, "vec", &[1, 2]).unwrap(),
-        BTreeMap::from([(1, 2)])
+        votes.votes(123, "vec", &[1]).unwrap(),
+        BTreeMap::from([(1, false)])
+    );
+    assert!(connection
+        .query_drop("UPDATE orphan_votes SET positive=2")
+        .is_err());
+    votes.save_vote(123, &context, true).unwrap();
+    assert_eq!(
+        votes.votes(123, "vec", &[1]).unwrap(),
+        BTreeMap::from([(1, true)])
     );
     assert!(votes.votes(456, "vec", &[1]).unwrap().is_empty());
     votes.delete_vote(123, &context).unwrap();
     assert!(votes.votes(123, "vec", &[1]).unwrap().is_empty());
+    let mut reopened = f.app.database.connect_votes().unwrap();
+    assert!(reopened.votes(123, "vec", &[1]).unwrap().is_empty());
     connection.query_drop("DROP TABLE orphan_votes").unwrap();
 }
 

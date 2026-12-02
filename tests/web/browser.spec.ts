@@ -360,11 +360,13 @@ test('continuity shows individual months and a complete overflow category',async
 
 test('orphan votes preview before login, survive a successful login and toggle off', async ({page,site},testInfo)=>{
   const card=page.locator('#candidate-cards .candidate-card').first();
-  const stars=card.locator('.candidate-rating button');
+  const buttons=card.locator('.candidate-rating button');
+  const positive=card.getByRole('button',{name:'Voto positivo',exact:true});
+  const negative=card.getByRole('button',{name:'Voto negativo',exact:true});
   let signedIn=false,loginSucceeds=false,holdSave=false;
   let releaseSave=()=>{};
   const savingGate=new Promise<void>(resolve=>{releaseSave=resolve;});
-  const votes=new Map<number,number>(),submitted: Record<string,unknown>[]=[];
+  const votes=new Map<number,boolean>(),submitted: Record<string,unknown>[]=[];
   await page.route('**/api/auth/session',route=>route.fulfill({json:{enabled:true,username:signedIn?'Test editor':null}}));
   await page.route('**/api/auth/login?*',route=>{
     const returnTo=new URL(route.request().url()).searchParams.get('return_to');
@@ -389,28 +391,30 @@ test('orphan votes preview before login, survive a successful login and toggle o
       assert(record(item)&&typeof item.page_id==='number');
       const context=JSON.stringify({target_id:item.page_id,dataset:query.dataset,sort_order:query.order,
         list_page:Number(query.offset)/16+1,page_position:index+1});
-      return [item.page_id,{stars:signedIn?votes.get(item.page_id)??null:null,receipt:{context,signature:Array(32).fill(123)}}];
+      return [item.page_id,{positive:signedIn?votes.get(item.page_id)??null:null,receipt:{context,signature:Array(32).fill(123)}}];
     }));
     await route.fulfill({response,json:result});
   });
   await page.route('**/api/orphan-votes',async route=>{
     assert(signedIn);
     const body: unknown=route.request().postDataJSON();
-    assert(record(body)&&record(body.receipt)&&typeof body.receipt.context==='string'&&(typeof body.stars==='number'||body.stars===null));
+    assert(record(body)&&record(body.receipt)&&typeof body.receipt.context==='string'&&(typeof body.positive==='boolean'||body.positive===null));
     const context: unknown=JSON.parse(body.receipt.context);
     assert(record(context)&&typeof context.target_id==='number');
-    submitted.push({stars:body.stars,...context});
-    if(body.stars===null)votes.delete(context.target_id);
+    submitted.push({positive:body.positive,...context});
+    if(body.positive===null)votes.delete(context.target_id);
     else {
       if(holdSave)await savingGate;
-      votes.set(context.target_id,body.stars);
+      votes.set(context.target_id,body.positive);
     }
-    return route.fulfill({json:{stars:body.stars}});
+    return route.fulfill({json:{positive:body.positive}});
   });
   await open(page,site,'/deorphanize/vec');
   await expect(page.locator('#candidate-sort')).toHaveValue('length-desc');
   await expect(card.locator('.candidate-title')).toHaveText(title(32));
-  await expect(stars).toHaveCount(5);
+  await expect(buttons).toHaveCount(2);
+  await expect(positive).toBeVisible();
+  await expect(negative).toBeVisible();
   await page.locator('#candidate-more').click();
   await expect(page.locator('#candidate-pages [aria-current=page]')).toHaveText('2');
   const connectPath=new URL(await card.locator('.connect-button').getAttribute('href')??'',site).pathname;
@@ -418,67 +422,86 @@ test('orphan votes preview before login, survive a successful login and toggle o
   expect(targetId).toBeGreaterThan(0);
   for(const [width,theme] of [[1280,'light'],[390,'dark']] as const) {
     await page.setViewportSize({width,height:844});
-    await page.locator('html').evaluate((node,value)=>{node.dataset.theme=value;},theme);
-    const layout=await stars.evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().top));
-    expect(layout.slice(0,3)).toEqual([layout[0],layout[0],layout[0]]);
-    expect(layout.slice(3)).toEqual([layout[3],layout[3]]);
-    expect(layout[3]).toBeGreaterThan(layout[0]);
+    if(await page.locator('html').getAttribute('data-theme')!==theme)await page.locator('#theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme',theme);
+    const layout=await buttons.evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().top));
+    expect(layout).toEqual([layout[0],layout[0]]);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
     await card.screenshot({path:testInfo.outputPath(`orphan-vote-${width}-${theme}.png`)});
   }
-  const rating=card.getByRole('button',{name:'4 stelle',exact:true});
   const dialog=page.getByRole('dialog',{name:'Accedi per votare'});
   const signIn=dialog.getByRole('button',{name:'Accedi con Wikimedia',exact:true});
-  await rating.focus();
+  const tooltip=card.getByRole('tooltip',{includeHidden:true});
+  await expect(tooltip).toBeHidden();
+  await positive.hover();
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toHaveText('Vota se questa pagina è pertinente alla selezione');
+  await negative.hover();
+  await expect(tooltip).toBeVisible();
+  await card.locator('.candidate-title').hover();
+  await expect(tooltip).toBeHidden();
+  await positive.focus();
+  await page.keyboard.press('Tab');
+  await expect(negative).toBeFocused();
+  await expect(tooltip).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(tooltip).toBeHidden();
   await page.keyboard.press('Space');
   await expect(dialog).toBeVisible();
-  await expect(stars).toHaveText(['★','★','★','★','☆']);
+  await expect(negative).toHaveAttribute('aria-pressed','true');
+  await expect(positive).toHaveAttribute('aria-pressed','false');
   await expect(dialog.getByRole('button',{name:'Annulla'})).toBeFocused();
   await dialog.screenshot({path:testInfo.outputPath('vote-login-390-dark.png')});
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  await expect(rating).toBeFocused();
-  await expect(stars).toHaveText(['☆','☆','☆','☆','☆']);
+  await expect(negative).toBeFocused();
+  await expect(negative).toHaveAttribute('aria-pressed','false');
   expect(submitted).toEqual([]);
 
-  await rating.click();
+  await negative.click();
   await signIn.click();
   await expect(page.locator('#candidate-vote-notice')).toHaveText('Voto annullato.');
   await expect(page.locator('#candidate-pages [aria-current=page]')).toHaveText('2');
-  await expect(rating).toHaveAttribute('aria-pressed','false');
+  await expect(negative).toHaveAttribute('aria-pressed','false');
   expect(submitted).toEqual([]);
 
   loginSucceeds=true;
-  await rating.click();
+  await negative.click();
   await signIn.click();
   await expect(page.locator('#candidate-vote-notice')).toHaveText('Voto salvato.');
   await expect(page.locator('#candidate-pages [aria-current=page]')).toHaveText('2');
-  await expect(rating).toHaveAttribute('aria-pressed','true');
-  await expect(stars).toHaveText(['★','★','★','★','☆']);
-  expect(submitted).toEqual([{stars:4,target_id:targetId,dataset:'fixture.json',sort_order:'length-desc',list_page:2,page_position:1}]);
+  await expect(negative).toHaveAttribute('aria-pressed','true');
+  await expect(positive).toHaveAttribute('aria-pressed','false');
+  expect(submitted).toEqual([{positive:false,target_id:targetId,dataset:'fixture.json',sort_order:'length-desc',list_page:2,page_position:1}]);
   await expect(page).toHaveURL(`${site}/deorphanize/vec`);
   expect(await page.evaluate(()=>sessionStorage.getItem('orphanwiki-pending-vote'))).toBeNull();
   await page.locator('#candidate-previous').click();
   await expect(page.locator('#candidate-pages [aria-current=page]')).toHaveText('1');
   await page.locator('#candidate-more').click();
-  await expect(rating).toHaveAttribute('aria-pressed','true');
-  await rating.click();
+  await expect(negative).toHaveAttribute('aria-pressed','true');
+  await positive.click();
+  await expect(card.locator('.candidate-rating-status')).toHaveText('Voto salvato.');
+  await expect(negative).toHaveAttribute('aria-pressed','false');
+  await expect(positive).toHaveAttribute('aria-pressed','true');
+  await card.screenshot({path:testInfo.outputPath('orphan-vote-selected-390-dark.png')});
+  await positive.click();
   await expect(card.locator('.candidate-rating-status')).toHaveText('Voto rimosso.');
-  await expect(stars).toHaveText(['☆','☆','☆','☆','☆']);
+  await expect(positive).toHaveAttribute('aria-pressed','false');
   holdSave=true;
-  await rating.dblclick();
+  await negative.dblclick();
   try {
-    await expect(stars).toHaveText(['☆','☆','☆','☆','☆']);
+    await expect(negative).toHaveAttribute('aria-pressed','false');
   } finally {releaseSave();}
   await expect(card.locator('.candidate-rating-status')).toHaveText('Voto rimosso.');
-  expect(submitted.map(vote=>vote.stars)).toEqual([4,null,4,null]);
+  expect(submitted.map(vote=>vote.positive)).toEqual([false,true,null,false,null]);
   await page.locator('#ui-language-toggle').click();
-  await expect(card.getByRole('button',{name:'4 stars',exact:true})).toHaveAttribute('aria-pressed','false');
+  const translatedNegative=card.getByRole('button',{name:'Negative vote',exact:true});
+  await expect(translatedNegative).toHaveAttribute('aria-pressed','false');
   await page.locator('#auth-toggle').click();
   await page.locator('#auth-logout').click();
   await expect(card.locator('.candidate-rating')).toHaveAttribute('aria-label',/Sign in with Wikimedia to vote/);
-  await expect(stars.nth(3)).toBeEnabled();
-  await expect(stars.nth(3)).toHaveAttribute('aria-pressed','false');
+  await expect(translatedNegative).toBeEnabled();
+  await expect(translatedNegative).toHaveAttribute('aria-pressed','false');
 });
 
 test('hidden pages opens independent options with keyboard and mobile support', async ({page, site, traffic}, testInfo) => {

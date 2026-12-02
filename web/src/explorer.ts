@@ -9,9 +9,9 @@ export const DEFAULT_CARD_ORDER='length-desc';
 const listPageSize=(kind: RemoteKind)=>kind==='cards'?16:25;
 export interface VoteReceipt {context: string; signature: number[]}
 export interface CardVote {
-  stars: number | null;
+  positive: boolean | null;
   receipt: VoteReceipt;
-  pendingStars?: number | null;
+  pendingVote?: boolean | null;
   saving?: Promise<void>;
 }
 export function readVoteReceipt(value: unknown): VoteReceipt | null {
@@ -20,15 +20,13 @@ export function readVoteReceipt(value: unknown): VoteReceipt | null {
     typeof byte==='number'&&Number.isInteger(byte)&&byte>=0&&byte<=255);
   return signature.length===32?{context:value.context,signature}:null;
 }
-export const validStars=(value: unknown): value is number=>
-  typeof value==='number'&&Number.isInteger(value)&&value>=1&&value<=5;
-export async function submitCardVote(receipt: VoteReceipt,stars: number | null): Promise<void> {
+export async function submitCardVote(receipt: VoteReceipt,positive: boolean | null): Promise<void> {
   const response=await fetch('/api/orphan-votes',{method:'POST',cache:'no-store',credentials:'same-origin',
-    headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(8000),body:JSON.stringify({stars,receipt})});
+    headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(8000),body:JSON.stringify({positive,receipt})});
   if(response.status===401)throw new Error('Accedi con Wikimedia per votare.');
   if(!response.ok)throw new Error('Impossibile salvare il voto. Riprova.');
   const result: unknown=await response.json();
-  if(!isRecord(result)||result.stars!==stars)throw new Error('Impossibile salvare il voto. Riprova.');
+  if(!isRecord(result)||result.positive!==positive)throw new Error('Impossibile salvare il voto. Riprova.');
 }
 interface RemoteList {
   key: string; offset: number; total: number; pages: PageObservation[]; creators: CreatorRow[];
@@ -51,23 +49,23 @@ let returningCardOffset=0;
 let remoteProfileEdits: RecentEdit[]=[];
 const pendingVotes=new Set<Promise<void>>();
 
-function saveCardVote(key: string,vote: CardVote,stars: number | null): Promise<void> | undefined {
+function saveCardVote(key: string,vote: CardVote,positive: boolean | null): Promise<void> | undefined {
   if(remoteList?.votes.get(key)!==vote||!context.authUsername)return;
-  vote.pendingStars=stars;
+  vote.pendingVote=positive;
   if(vote.saving)return vote.saving;
   const saving=(async()=>{
-    let next=stars;
+    let next=positive;
     for(;;) {
       await submitCardVote(vote.receipt,next);
-      vote.stars=next;
-      const wanted=vote.pendingStars;
+      vote.positive=next;
+      const wanted=vote.pendingVote;
       if(wanted===undefined||wanted===next)break;
       next=wanted;
     }
   })();
   vote.saving=saving;
   pendingVotes.add(saving);
-  const finish=()=>{pendingVotes.delete(saving);delete vote.saving;delete vote.pendingStars;};
+  const finish=()=>{pendingVotes.delete(saving);delete vote.saving;delete vote.pendingVote;};
   void saving.then(finish,finish);
   return saving;
 }
@@ -208,9 +206,9 @@ async function loadDatabaseList(kind: RemoteKind,render: ()=>void): Promise<void
       if(kind==='cards'&&isRecord(voting)) {
         for(const page of next.pages) {
           const key=context.pageKey(page),vote=voting[key];
-          if(isRecord(vote)&&(vote.stars===null||validStars(vote.stars))) {
+          if(isRecord(vote)&&(vote.positive===null||typeof vote.positive==='boolean')) {
             const receipt=readVoteReceipt(vote.receipt);
-            if(receipt)next.votes.set(key,{stars:context.authUsername?vote.stars:null,receipt});
+            if(receipt)next.votes.set(key,{positive:context.authUsername?vote.positive:null,receipt});
           }
         }
       }

@@ -25,7 +25,7 @@ struct Receipt {
 #[serde(deny_unknown_fields)]
 struct VoteSubmission {
     #[serde(deserialize_with = "Option::deserialize")]
-    stars: Option<u8>,
+    positive: Option<bool>,
     receipt: Receipt,
 }
 
@@ -138,7 +138,7 @@ fn receipts(
         };
         cards.insert(
             target_id.to_string(),
-            json!({"stars":votes.get(&target_id),"receipt":receipt}),
+            json!({"positive":votes.get(&target_id),"receipt":receipt}),
         );
     }
     Ok(Value::Object(cards))
@@ -149,12 +149,12 @@ pub(super) async fn handle(
     request: Request,
 ) -> Response {
     match submit(app, request).await {
-        Ok(stars) => response(StatusCode::OK, json!({"stars": stars})),
+        Ok(positive) => response(StatusCode::OK, json!({"positive": positive})),
         Err(error) => error.into_response(),
     }
 }
 
-async fn submit(app: Arc<ReviewApplication>, request: Request) -> ReviewResult<Option<u8>> {
+async fn submit(app: Arc<ReviewApplication>, request: Request) -> ReviewResult<Option<bool>> {
     if request.method() != Method::POST {
         return Err(ReviewError::new(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -167,26 +167,23 @@ async fn submit(app: Arc<ReviewApplication>, request: Request) -> ReviewResult<O
         .await
         .map_err(|_| ReviewError::invalid())?;
     let body: VoteSubmission = serde_json::from_slice(&body).map_err(|_| ReviewError::invalid())?;
-    if body.stars.is_some_and(|stars| !(1..=5).contains(&stars)) {
-        return Err(ReviewError::invalid());
-    }
     let Receipt { context, signature } = body.receipt;
     let verified = |scope: &str| {
         hmac::verify(&access.key, &signed_message(scope, &context), &signature).is_ok()
     };
-    if !(verified(&session.cookie) || body.stars.is_some() && verified(GUEST_SCOPE)) {
+    if !(verified(&session.cookie) || body.positive.is_some() && verified(GUEST_SCOPE)) {
         return Err(ReviewError::invalid());
     }
     let context: VoteContext =
         serde_json::from_str(&context).map_err(|_| ReviewError::invalid())?;
     tokio::task::spawn_blocking(move || {
         let mut storage = app.database.connect_votes()?;
-        if let Some(stars) = body.stars {
-            storage.save_vote(session.user_id, &context, stars)?;
+        if let Some(positive) = body.positive {
+            storage.save_vote(session.user_id, &context, positive)?;
         } else {
             storage.delete_vote(session.user_id, &context)?;
         }
-        Ok(body.stars)
+        Ok(body.positive)
     })
     .await
     .map_err(|_| ReviewError::unavailable())?

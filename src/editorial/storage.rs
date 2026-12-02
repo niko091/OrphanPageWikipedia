@@ -2,10 +2,11 @@ use super::{votes::VoteContext, *};
 
 const VOTE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS orphan_votes (
     user_id BIGINT NOT NULL, language VARCHAR(20) NOT NULL, target_id BIGINT NOT NULL,
-    stars SMALLINT NOT NULL CHECK (stars BETWEEN 1 AND 5), voted_at VARCHAR(32) NOT NULL,
+    positive BOOLEAN NOT NULL CHECK (positive IN (0, 1)), voted_at VARCHAR(32) NOT NULL,
     dataset VARCHAR(255) NOT NULL, sort_order VARCHAR(32) NOT NULL,
     list_page BIGINT NOT NULL, page_position BIGINT NOT NULL,
     PRIMARY KEY (user_id, language, target_id))";
+const VOTE_COLUMNS: &str = "user_id, language, target_id, positive, voted_at, dataset, sort_order, list_page, page_position";
 
 #[derive(Clone)]
 pub enum ReviewDatabase {
@@ -161,9 +162,9 @@ impl Storage {
         user_id: u64,
         language: &str,
         ids: &[u64],
-    ) -> ReviewResult<BTreeMap<u64, u8>> {
+    ) -> ReviewResult<BTreeMap<u64, bool>> {
         let markers = vec!["?"; ids.len()].join(",");
-        let sql = format!("SELECT target_id, stars FROM orphan_votes WHERE user_id=? AND language=? AND target_id IN ({markers})");
+        let sql = format!("SELECT target_id, positive FROM orphan_votes WHERE user_id=? AND language=? AND target_id IN ({markers})");
         let mut values = vec![user_id.into(), language.into()];
         values.extend(ids.iter().copied().map(SqlValue::from));
         match self {
@@ -179,7 +180,7 @@ impl Storage {
                     .map_err(|_| ReviewError::unavailable())
             }
             Self::Mysql(db) => {
-                let rows: Vec<(u64, u8)> = db
+                let rows: Vec<(u64, bool)> = db
                     .exec(&sql, Self::mysql_parameters(&values))
                     .map_err(|_| ReviewError::unavailable())?;
                 Ok(rows.into_iter().collect())
@@ -191,7 +192,7 @@ impl Storage {
         &mut self,
         user_id: u64,
         context: &VoteContext,
-        stars: u8,
+        positive: bool,
     ) -> ReviewResult<()> {
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
         let voted_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -199,18 +200,19 @@ impl Storage {
             user_id.into(),
             context.language.as_str().into(),
             context.target_id.into(),
-            u64::from(stars).into(),
+            u64::from(positive).into(),
             voted_at.as_str().into(),
             context.dataset.as_str().into(),
             context.sort_order.as_str().into(),
             context.list_page.into(),
             context.page_position.into(),
         ];
-        let insert = "INSERT INTO orphan_votes (user_id, language, target_id, stars, voted_at, dataset, sort_order, list_page, page_position) VALUES (?,?,?,?,?,?,?,?,?)";
+        let insert =
+            format!("INSERT INTO orphan_votes ({VOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)");
         let update = match self {
-            Self::Sqlite(_) => "ON CONFLICT (user_id, language, target_id) DO UPDATE SET stars=excluded.stars, voted_at=excluded.voted_at,
+            Self::Sqlite(_) => "ON CONFLICT (user_id, language, target_id) DO UPDATE SET positive=excluded.positive, voted_at=excluded.voted_at,
                 dataset=excluded.dataset, sort_order=excluded.sort_order, list_page=excluded.list_page, page_position=excluded.page_position",
-            Self::Mysql(_) => "ON DUPLICATE KEY UPDATE stars=VALUES(stars), voted_at=VALUES(voted_at),
+            Self::Mysql(_) => "ON DUPLICATE KEY UPDATE positive=VALUES(positive), voted_at=VALUES(voted_at),
                 dataset=VALUES(dataset), sort_order=VALUES(sort_order), list_page=VALUES(list_page), page_position=VALUES(page_position)",
         };
         self.execute(&format!("{insert} {update}"), &values)?;
