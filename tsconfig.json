@@ -17,6 +17,7 @@
     "noUnusedParameters": true
   },
   "files": [
+    "web/src/appearance.ts",
     "web/src/app.ts"
   ]
 }

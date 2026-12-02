@@ -35,6 +35,16 @@ body {
   margin: 0;
 }
 
+/* Keep the selected canvas visible until the initial markup has been translated. */
+:root[data-language-pending] body {
+  visibility: hidden;
+}
+
+:root[data-theme="dark"] #theme-light-icon,
+:root:not([data-theme="dark"]) #theme-dark-icon {
+  display: none;
+}
+
 header,main,footer {
   width: min(100%,1480px);
   margin: 0 auto;

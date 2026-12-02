@@ -265,8 +265,6 @@ export interface UIElements {
   'origin-section': HTMLElement;
   'origins': HTMLElement;
   'status': HTMLElement;
-  'theme-dark-icon': HTMLElement;
-  'theme-light-icon': HTMLElement;
   'theme-toggle': HTMLButtonElement;
   'topics-full': HTMLElement;
   'topics-full-metric': HTMLSelectElement;

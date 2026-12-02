@@ -21,8 +21,13 @@ async function stop(server: ChildProcess): Promise<void> {
   });
 }
 
-const test = base.extend<{traffic: {editorial: string[]}}, {site: string; proposalPreview: boolean}>({
+const test = base.extend<{traffic: {editorial: string[]}; startInItalian: boolean}, {site: string; proposalPreview: boolean}>({
   proposalPreview: [false, {scope: 'worker', option: true}],
+  startInItalian: [true, {option: true}],
+  storageState: async ({site,startInItalian},use)=>{
+    const origins=startInItalian?[{origin:site,localStorage:[{name:'orphanwiki-language',value:'it'}]}]:[];
+    await use({cookies:[],origins});
+  },
   site: [async ({proposalPreview}, use) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'orphanwiki-browser-'));
     let server: ChildProcess | undefined;
@@ -947,6 +952,54 @@ test('additional LLM providers retain their selection and expose plain chat link
     await page.keyboard.press('Escape');
     await expect(page.locator('#llm-prompt-text')).toHaveValue('');
   }
+});
+
+test.describe('interface preferences',()=>{
+  test.use({startInItalian:false});
+
+  test('applies saved preferences before the dashboard app loads',async({page,site},testInfo)=>{
+    await page.emulateMedia({colorScheme:'light'});
+    await page.setViewportSize({width:1280,height:844});
+    let pauseApp=false;
+    let releaseApp: (()=>void) | undefined;
+    await page.route(/\/assets\/app\.js\?v=/,async route=>{
+      if(pauseApp)await new Promise<void>(resolve=>{releaseApp=resolve;});
+      await route.continue();
+    });
+    const resumeApp=()=>{
+      pauseApp=false;releaseApp?.();releaseApp=undefined;
+    };
+    const checkBeforeApp=async(navigate: ()=>Promise<unknown>,language: 'en' | 'it',theme: 'light' | 'dark',screenshot?: string)=>{
+      pauseApp=true;
+      try {
+        await navigate();
+        await expect.poll(()=>Boolean(releaseApp)).toBe(true);
+        await expect(page.locator('html')).toHaveAttribute('lang',language);
+        await expect(page.locator('html')).toHaveCSS('background-color',theme==='dark'?'rgb(16, 20, 24)':'rgb(248, 249, 250)');
+        await expect(page.locator('#creators-link')).toHaveText(language==='en'?'Who creates the Orphan pages':'Chi crea le pagine orfane');
+        await expect(page.locator('#creators-link')).toBeVisible();
+        await expect(page.locator('#ui-language-toggle')).toHaveText(language.toUpperCase());
+        await expect(page.locator('#theme-'+theme+'-icon')).toBeVisible();
+        await expect(page.locator('body')).toHaveAttribute('data-loading','true');
+        if(screenshot)await page.screenshot({path:testInfo.outputPath(screenshot)});
+      } finally {resumeApp();}
+      await expect(page.locator('body')).toHaveAttribute('data-loading','false');
+    };
+    const follow=(id: string,route: string)=>()=>Promise.all([
+      page.waitForURL(site+route,{waitUntil:'commit'}),page.locator(id).click({noWaitAfter:true}),
+    ]);
+    await checkBeforeApp(()=>page.goto(site+'/deorphanize/vec',{waitUntil:'commit'}),'en','light');
+    await page.locator('#theme-toggle').click();
+    await checkBeforeApp(follow('#creators-link','/creators/vec'),'en','dark','creators-first-render-dark.png');
+    await checkBeforeApp(()=>page.reload({waitUntil:'commit'}),'en','dark');
+    await page.locator('#ui-language-toggle').click();
+    await page.setViewportSize({width:390,height:844});
+    await checkBeforeApp(follow('#articles-link','/articles/vec'),'it','dark','articles-first-render-italian-dark.png');
+    await checkBeforeApp(()=>page.reload({waitUntil:'commit'}),'it','dark');
+    await page.locator('#footer-about').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme','dark');
+    await expect(page.getByRole('link',{name:'Chi crea le pagine orfane'})).toBeVisible();
+  });
 });
 
 test('mobile layout, keyboard controls and Escape cleanup', async ({page, site},testInfo) => {

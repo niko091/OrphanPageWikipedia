@@ -391,7 +391,7 @@ const translations: Record<string, string> = {
 export function readPreference<T extends string>(key: string, fallback: T, choices: readonly T[]): T {
   try {const value=window.localStorage.getItem(key);return value!==null&&choices.includes(value as T)?value as T:fallback;} catch {return fallback;}
 }
-export let uiLanguage=readPreference('orphanwiki-language','it',['it','en']);
+export let uiLanguage=readPreference('orphanwiki-language','en',['it','en']);
 export const locale=()=>uiLanguage==='en'?'en-GB':'it-IT';
 export function t(text: string, values: Record<string, string | number | undefined> = {}) {
   const translated=uiLanguage==='en'?(translations[text]??text):text;

@@ -1,113 +1,113 @@
 <!doctype html>
-<html lang="it">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Analyzing and Categorizing Orphan Pages in Wikipedia</title><link rel="stylesheet" href="/assets/style.css?v=64bd6920172a"></head>
-<body data-page="deorphanize">
-<header><div class="header-row"><h1>Analyzing and Categorizing Orphan Pages in Wikipedia</h1><div class="preferences"><button type="button" id="ui-language-toggle" class="preference-button" aria-label="Interfaccia italiana: passa all’inglese">IT</button><button type="button" id="theme-toggle" class="preference-button theme-button" aria-label="Modalità chiara: passa alla modalità scura"><span id="theme-light-icon"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></span><span id="theme-dark-icon" hidden><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5 8.5 8.5 0 1 0 20.5 14.2Z"></path></svg></span></button><details id="auth-menu" class="account-menu"><summary id="auth-toggle" class="preference-button" aria-label="Account Wikimedia" data-i18n-aria-label="Account Wikimedia"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 21v-2a8 8 0 0 1 16 0v2"></path></svg></summary><div class="account-panel"><button type="button" id="auth-login" data-i18n="Accedi con Wikimedia">Accedi con Wikimedia</button><a id="auth-user" hidden target="_blank" rel="noopener noreferrer"></a><button id="auth-logout" type="button" hidden data-i18n="Esci">Esci</button><p id="auth-status" role="alert" hidden></p></div></details></div></div></header>
-<nav class="page-nav" aria-label="Pagine di analisi" data-i18n-aria-label="Pagine di analisi"><a id="articles-link" href="/articles" data-i18n="Analisi delle voci">Analisi delle voci</a><a id="creators-link" href="/creators" data-i18n="Chi crea le pagine orfane">Chi crea le pagine orfane</a><a id="deorphanize-link" aria-current="page" href="/deorphanize" data-i18n="De-orfanizzare le pagine">De-orfanizzare le pagine</a></nav>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Analyzing and Categorizing Orphan Pages in Wikipedia</title><script src="/assets/appearance.js?v=e1b2d0440049"></script><link rel="stylesheet" href="/assets/style.css?v=f67cbf892028"></head>
+<body data-loading="true" data-page="deorphanize">
+<header><div class="header-row"><h1>Analyzing and Categorizing Orphan Pages in Wikipedia</h1><div class="preferences"><button type="button" id="ui-language-toggle" class="preference-button" aria-label="English interface: switch to Italian">EN</button><button type="button" id="theme-toggle" class="preference-button theme-button" aria-label="Light mode: switch to dark mode"><span id="theme-light-icon"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></span><span id="theme-dark-icon"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5 8.5 8.5 0 1 0 20.5 14.2Z"></path></svg></span></button><details id="auth-menu" class="account-menu"><summary id="auth-toggle" class="preference-button" aria-label="Wikimedia account" data-i18n-aria-label="Account Wikimedia"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 21v-2a8 8 0 0 1 16 0v2"></path></svg></summary><div class="account-panel"><button type="button" id="auth-login" data-i18n="Accedi con Wikimedia">Log in with Wikimedia</button><a id="auth-user" hidden target="_blank" rel="noopener noreferrer"></a><button id="auth-logout" type="button" hidden data-i18n="Esci">Log out</button><p id="auth-status" role="alert" hidden></p></div></details></div></div></header>
+<nav class="page-nav" aria-label="Analysis pages" data-i18n-aria-label="Pagine di analisi"><a id="articles-link" href="/articles" data-i18n="Analisi delle voci">Article analysis</a><a id="creators-link" href="/creators" data-i18n="Chi crea le pagine orfane">Who creates the Orphan pages</a><a id="deorphanize-link" aria-current="page" href="/deorphanize" data-i18n="De-orfanizzare le pagine">De-orphan articles</a></nav>
 <main>
-<div class="toolbar"><label><span data-i18n="Lingua di Wikipedia">Lingua di Wikipedia</span><select id="dataset"></select></label><label><span data-i18n="Modello LLM">Modello LLM</span><select id="llm-provider"></select></label><label><span data-i18n="Nome utente Wikimedia">Nome utente Wikimedia</span><input id="profile-username" type="text" autocomplete="username" maxlength="255" placeholder="Nome utente" data-i18n-placeholder="Nome utente"></label><button id="profile-apply" type="button" data-i18n="Personalizza le proposte">Personalizza le proposte</button></div>
-<p id="status" role="status" data-i18n="Caricamento dei dataset…">Caricamento dei dataset…</p><p id="profile-status" role="status" class="muted"></p>
+<div class="toolbar"><label><span data-i18n="Lingua di Wikipedia">Wikipedia language</span><select id="dataset"></select></label><label><span data-i18n="Modello LLM">LLM provider</span><select id="llm-provider"></select></label><label><span data-i18n="Nome utente Wikimedia">Wikimedia username</span><input id="profile-username" type="text" autocomplete="username" maxlength="255" placeholder="Username" data-i18n-placeholder="Nome utente"></label><button id="profile-apply" type="button" data-i18n="Personalizza le proposte">Personalize suggestions</button></div>
+<p id="status" role="status" data-i18n="Caricamento dei dataset…">Loading datasets…</p><p id="profile-status" role="status" class="muted"></p>
 <p id="review-service-status" class="muted" role="status"></p>
 <section class="panel" id="candidate-section" aria-labelledby="candidate-heading">
-<h2 id="candidate-heading" data-i18n="Da quali pagine possiamo collegare le orfane?">Da quali pagine possiamo collegare le orfane?</h2>
-<p data-i18n="Seleziona Connetti per vedere le pagine candidate e i collegamenti già presenti nelle altre lingue. Ogni proposta richiede una verifica del contenuto.">Seleziona Connetti per vedere le pagine candidate e i collegamenti già presenti nelle altre lingue. Ogni proposta richiede una verifica del contenuto.</p>
+<h2 id="candidate-heading" data-i18n="Da quali pagine possiamo collegare le orfane?">Which pages could link to orphans?</h2>
+<p data-i18n="Seleziona Connetti per vedere le pagine candidate e i collegamenti già presenti nelle altre lingue. Ogni proposta richiede una verifica del contenuto.">Select Connect to see candidate pages and existing links in other languages. Each proposal requires a content review.</p>
 <div class="list-controls">
   <label>
-    <span data-i18n="Cerca una voce orfana">Cerca una voce orfana</span>
-    <input id="candidate-search" type="search" placeholder="Titolo della voce" data-i18n-placeholder="Titolo della voce">
+    <span data-i18n="Cerca una voce orfana">Search orphan articles</span>
+    <input id="candidate-search" type="search" placeholder="Article title" data-i18n-placeholder="Titolo della voce">
   </label>
   <label>
-    <span data-i18n="Categoria">Categoria</span>
-    <input id="candidate-category" type="search" list="candidate-categories" placeholder="Cerca una categoria…" data-i18n-placeholder="Cerca una categoria…">
+    <span data-i18n="Categoria">Category</span>
+    <input id="candidate-category" type="search" list="candidate-categories" placeholder="Search categories…" data-i18n-placeholder="Cerca una categoria…">
     <datalist id="candidate-categories"></datalist>
   </label>
   <label>
-    <span data-i18n="Ordina per">Ordina per</span>
+    <span data-i18n="Ordina per">Sort by</span>
     <select id="candidate-sort">
-      <option value="length-desc" data-i18n="Dimensione: più grandi">Dimensione: più grandi</option>
-      <option value="length-asc" data-i18n="Dimensione: più piccole">Dimensione: più piccole</option>
-      <option id="profile-sort-option" value="personalized" disabled data-i18n="Affinità con i miei temi">Affinità con i miei temi</option>
-      <option value="candidates-desc" data-i18n="Collegamenti possibili: più numerosi">Collegamenti possibili: più numerosi</option>
-      <option value="candidates-asc" data-i18n="Collegamenti possibili: meno numerosi">Collegamenti possibili: meno numerosi</option>
-      <option value="date-desc" data-i18n="Creazione: più recenti">Creazione: più recenti</option>
-      <option value="date-asc" data-i18n="Creazione: più vecchie">Creazione: più vecchie</option>
+      <option value="length-desc" data-i18n="Dimensione: più grandi">Size: largest first</option>
+      <option value="length-asc" data-i18n="Dimensione: più piccole">Size: smallest first</option>
+      <option id="profile-sort-option" value="personalized" disabled data-i18n="Affinità con i miei temi">Affinity with my topics</option>
+      <option value="candidates-desc" data-i18n="Collegamenti possibili: più numerosi">Possible links: most first</option>
+      <option value="candidates-asc" data-i18n="Collegamenti possibili: meno numerosi">Possible links: fewest first</option>
+      <option value="date-desc" data-i18n="Creazione: più recenti">Created: newest first</option>
+      <option value="date-asc" data-i18n="Creazione: più vecchie">Created: oldest first</option>
     </select>
   </label>
   <div id="candidate-hidden-control">
-    <button id="candidate-hidden" type="button" aria-expanded="false" aria-controls="candidate-hidden-options" title="Scegli quali pagine nascoste mostrare." data-i18n-title="Scegli quali pagine nascoste mostrare." data-i18n="Pagine nascoste">Pagine nascoste</button>
-    <div id="candidate-hidden-options" role="group" aria-label="Pagine nascoste" data-i18n-aria-label="Pagine nascoste" hidden>
-      <fieldset><legend data-i18n="Pagine da deorfanizzare">Pagine da deorfanizzare</legend>
-      <label><input id="candidate-show-disambiguation" type="checkbox"><span data-i18n="Mostra pagine di disambiguazione">Mostra pagine di disambiguazione</span></label>
-      <label><input id="candidate-show-redirects" type="checkbox"><span data-i18n="Mostra pagine di redirect">Mostra pagine di redirect</span></label>
-      <label title="Include anche le voci con dato non disponibile." data-i18n-title="Include anche le voci con dato non disponibile."><input id="candidate-show-without-connections" type="checkbox"><span data-i18n="Mostra pagine senza collegamenti possibili">Mostra pagine senza collegamenti possibili</span></label>
-      <label><input id="candidate-show-names" type="checkbox"><span data-i18n="Mostra categorie di nomi e cognomi">Mostra categorie di nomi e cognomi</span></label>
-      <label><input id="candidate-show-indexes" type="checkbox"><span data-i18n="Mostra indici di insiemi e liste di liste">Mostra indici di insiemi e liste di liste</span></label>
-      <label><input id="candidate-show-maintenance" type="checkbox"><span data-i18n="Mostra pagine di deposito temporaneo">Mostra pagine di deposito temporaneo</span></label>
+    <button id="candidate-hidden" type="button" aria-expanded="false" aria-controls="candidate-hidden-options" title="Choose which hidden pages to show." data-i18n-title="Scegli quali pagine nascoste mostrare." data-i18n="Pagine nascoste">Hidden pages</button>
+    <div id="candidate-hidden-options" role="group" aria-label="Hidden pages" data-i18n-aria-label="Pagine nascoste" hidden>
+      <fieldset><legend data-i18n="Pagine da deorfanizzare">Pages to deorphan</legend>
+      <label><input id="candidate-show-disambiguation" type="checkbox"><span data-i18n="Mostra pagine di disambiguazione">Show disambiguation pages</span></label>
+      <label><input id="candidate-show-redirects" type="checkbox"><span data-i18n="Mostra pagine di redirect">Show redirect pages</span></label>
+      <label title="Also includes articles with unavailable data." data-i18n-title="Include anche le voci con dato non disponibile."><input id="candidate-show-without-connections" type="checkbox"><span data-i18n="Mostra pagine senza collegamenti possibili">Show pages without possible connections</span></label>
+      <label><input id="candidate-show-names" type="checkbox"><span data-i18n="Mostra categorie di nomi e cognomi">Show given-name and surname categories</span></label>
+      <label><input id="candidate-show-indexes" type="checkbox"><span data-i18n="Mostra indici di insiemi e liste di liste">Show set indexes and lists of lists</span></label>
+      <label><input id="candidate-show-maintenance" type="checkbox"><span data-i18n="Mostra pagine di deposito temporaneo">Show temporary maintenance holdings</span></label>
       </fieldset>
-      <fieldset><legend data-i18n="Collegamenti consigliati">Collegamenti consigliati</legend>
-      <label><input id="candidate-hide-link-disambiguation" type="checkbox"><span data-i18n="Nascondi collegamenti da disambigue">Nascondi collegamenti da disambigue</span></label>
-      <label><input id="candidate-hide-link-names" type="checkbox"><span data-i18n="Nascondi collegamenti da categorie di nomi e cognomi">Nascondi collegamenti da categorie di nomi e cognomi</span></label>
-      <label><input id="candidate-hide-link-redirects" type="checkbox"><span data-i18n="Nascondi collegamenti da redirect e soft redirect">Nascondi collegamenti da redirect e soft redirect</span></label>
+      <fieldset><legend data-i18n="Collegamenti consigliati">Suggested links</legend>
+      <label><input id="candidate-hide-link-disambiguation" type="checkbox"><span data-i18n="Nascondi collegamenti da disambigue">Hide links from disambiguation pages</span></label>
+      <label><input id="candidate-hide-link-names" type="checkbox"><span data-i18n="Nascondi collegamenti da categorie di nomi e cognomi">Hide links from given-name and surname categories</span></label>
+      <label><input id="candidate-hide-link-redirects" type="checkbox"><span data-i18n="Nascondi collegamenti da redirect e soft redirect">Hide links from redirects and soft redirects</span></label>
       </fieldset>
-      <p class="muted" data-i18n="Filtri sulle categorie disponibili, non una classificazione completa. Tipi sconosciuti e hatnote non sono identificabili. I conteggi totali restano invariati.">Filtri sulle categorie disponibili, non una classificazione completa. Tipi sconosciuti e hatnote non sono identificabili. I conteggi totali restano invariati.</p>
+      <p class="muted" data-i18n="Filtri sulle categorie disponibili, non una classificazione completa. Tipi sconosciuti e hatnote non sono identificabili. I conteggi totali restano invariati.">Filters use available categories, not a complete classification. Unknown types and hatnotes cannot be identified. Total counts remain unchanged.</p>
     </div>
   </div>
 </div>
 <p id="candidate-info" role="status"></p>
 <p id="candidate-vote-notice" role="status"></p>
-<div id="candidate-cards" class="candidate-grid"></div><nav class="list-pagination" aria-label="Paginazione delle schede" data-i18n-aria-label="Paginazione delle schede"><button type="button" id="candidate-previous" hidden data-i18n="Precedente">Precedente</button><span id="candidate-pages" class="pagination-pages" hidden></span><button type="button" id="candidate-more" hidden data-i18n="Successiva">Successiva</button></nav>
+<div id="candidate-cards" class="candidate-grid"></div><nav class="list-pagination" aria-label="Card pagination" data-i18n-aria-label="Paginazione delle schede"><button type="button" id="candidate-previous" hidden data-i18n="Precedente">Prev</button><span id="candidate-pages" class="pagination-pages" hidden></span><button type="button" id="candidate-more" hidden data-i18n="Successiva">Next</button></nav>
 </section>
 </main>
 <footer>
-<nav class="footer-nav" aria-label="Informazioni sul progetto" data-i18n-aria-label="Informazioni sul progetto">
-<a id="footer-repository" href="https://github.com/niko091/OrphanPageWikipedia" data-i18n="Repository GitHub">Repository GitHub</a>
+<nav class="footer-nav" aria-label="Project information" data-i18n-aria-label="Informazioni sul progetto">
+<a id="footer-repository" href="https://github.com/niko091/OrphanPageWikipedia" data-i18n="Repository GitHub">GitHub repository</a>
 <a id="footer-issue" href="https://github.com/niko091/OrphanPageWikipedia/issues/new" data-i18n="Open an Issue">Open an Issue</a>
-<a id="footer-license" href="https://github.com/niko091/OrphanPageWikipedia/blob/main/LICENSE" data-i18n="Licenza MIT">Licenza MIT</a>
+<a id="footer-license" href="https://github.com/niko091/OrphanPageWikipedia/blob/main/LICENSE" data-i18n="Licenza MIT">MIT license</a>
 <a id="footer-about" href="/about" data-i18n="About">About</a>
 </nav>
 </footer>
 <dialog id="vote-login-dialog" aria-labelledby="vote-login-title" aria-describedby="vote-login-description">
-  <h2 id="vote-login-title" data-i18n="Accedi per votare">Accedi per votare</h2>
-  <p id="vote-login-description" data-i18n="Accedi con il tuo account Wikimedia per salvare questa valutazione.">Accedi con il tuo account Wikimedia per salvare questa valutazione.</p>
+  <h2 id="vote-login-title" data-i18n="Accedi per votare">Log in to vote</h2>
+  <p id="vote-login-description" data-i18n="Accedi con il tuo account Wikimedia per salvare questa valutazione.">Log in with your Wikimedia account to save this rating.</p>
   <p id="vote-login-status" role="status"></p>
   <div class="prompt-actions">
-    <button id="vote-login-cancel" type="button" autofocus data-i18n="Annulla">Annulla</button>
-    <button id="vote-login" type="button" class="prompt-copy" data-i18n="Accedi con Wikimedia">Accedi con Wikimedia</button>
+    <button id="vote-login-cancel" type="button" autofocus data-i18n="Annulla">Cancel</button>
+    <button id="vote-login" type="button" class="prompt-copy" data-i18n="Accedi con Wikimedia">Log in with Wikimedia</button>
   </div>
 </dialog>
 <dialog id="llm-prompt" aria-labelledby="llm-prompt-title">
   <h2 id="llm-prompt-title">Prompt</h2>
-  <p data-i18n="Le fonti vengono lette da Wikipedia dopo il clic. Invia il prompt e le fonti manualmente al modello scelto.">Le fonti vengono lette da Wikipedia dopo il clic. Invia il prompt e le fonti manualmente al modello scelto.</p>
+  <p data-i18n="Le fonti vengono lette da Wikipedia dopo il clic. Invia il prompt e le fonti manualmente al modello scelto.">Sources are read from Wikipedia after your click. Send the prompt and sources manually to the selected model.</p>
   <p id="llm-prompt-status" role="status"></p>
   <div class="prompt-options">
-    <label><input type="checkbox" id="llm-prompt-debug"><span data-i18n="Aggiungi DEBUG (test del prompt)">Aggiungi DEBUG (test del prompt)</span></label>
-    <label><input type="checkbox" id="llm-prompt-split"><span data-i18n="Separa prompt e fonti">Separa prompt e fonti</span></label>
+    <label><input type="checkbox" id="llm-prompt-debug"><span data-i18n="Aggiungi DEBUG (test del prompt)">Add DEBUG (prompt testing)</span></label>
+    <label><input type="checkbox" id="llm-prompt-split"><span data-i18n="Separa prompt e fonti">Split prompt</span></label>
   </div>
   <textarea id="llm-prompt-text" readonly spellcheck="false" aria-label="Prompt"></textarea>
   <div class="prompt-actions">
-    <button type="button" id="llm-prompt-copy" class="prompt-copy" disabled data-i18n="Copia prompt e fonti">Copia prompt e fonti</button>
-    <button type="button" id="llm-prompt-copy-text" class="prompt-copy" hidden disabled data-i18n="Copia prompt">Copia prompt</button>
-    <button type="button" id="llm-prompt-copy-sources" class="prompt-copy" hidden disabled data-i18n="Copia fonti">Copia fonti</button>
+    <button type="button" id="llm-prompt-copy" class="prompt-copy" disabled data-i18n="Copia prompt e fonti">Copy prompt and sources</button>
+    <button type="button" id="llm-prompt-copy-text" class="prompt-copy" hidden disabled data-i18n="Copia prompt">Copy prompt</button>
+    <button type="button" id="llm-prompt-copy-sources" class="prompt-copy" hidden disabled data-i18n="Copia fonti">Copy Sources</button>
     <a id="llm-prompt-open" class="connect-button" target="_blank" rel="noopener noreferrer">Apri chat</a>
     <button type="button" id="llm-prompt-finished" disabled>Finished</button>
-    <button type="button" id="llm-prompt-close" data-i18n="Chiudi">Chiudi</button>
+    <button type="button" id="llm-prompt-close" data-i18n="Chiudi">Close</button>
   </div>
 </dialog>
-<dialog id="review-dialog" aria-labelledby="review-title"><h2 id="review-title" data-i18n="Valuta le coppie di pagine">Valuta le coppie di pagine</h2><p id="review-dialog-status" role="status"></p><div id="review-rows"></div><div class="prompt-actions"><button id="review-close" type="button" data-i18n="Chiudi">Chiudi</button></div></dialog>
+<dialog id="review-dialog" aria-labelledby="review-title"><h2 id="review-title" data-i18n="Valuta le coppie di pagine">Review candidate page pairs</h2><p id="review-dialog-status" role="status"></p><div id="review-rows"></div><div class="prompt-actions"><button id="review-close" type="button" data-i18n="Chiudi">Close</button></div></dialog>
 <dialog id="proposal-dialog" aria-labelledby="proposal-title">
   <div class="proposal-content">
-    <h2 id="proposal-title" data-i18n="Proposte di collegamento">Proposte di collegamento</h2>
+    <h2 id="proposal-title" data-i18n="Proposte di collegamento">Link suggestions</h2>
     <section id="proposal-reviews" aria-labelledby="proposal-review-title">
-      <h3 id="proposal-review-title" data-i18n="Valuta le coppie di pagine">Valuta le coppie di pagine</h3>
-      <p id="proposal-preview" class="proposal-preview" hidden data-i18n="Anteprima locale. Le proposte sono simulate.">Anteprima locale. Le proposte sono simulate.</p>
+      <h3 id="proposal-review-title" data-i18n="Valuta le coppie di pagine">Review candidate page pairs</h3>
+      <p id="proposal-preview" class="proposal-preview" hidden data-i18n="Anteprima locale. Le proposte sono simulate.">Local preview. Suggestions are simulated.</p>
       <p id="proposal-status" role="status"></p>
       <p id="proposal-review-status" role="status" hidden></p>
       <div id="proposal-review-rows"></div>
     </section>
   </div>
   <div class="prompt-actions">
-    <button id="proposal-retry" type="button" hidden data-i18n="Riprova">Riprova</button>
-    <button id="proposal-close" type="button" autofocus data-i18n="Chiudi">Chiudi</button>
+    <button id="proposal-retry" type="button" hidden data-i18n="Riprova">Retry</button>
+    <button id="proposal-close" type="button" autofocus data-i18n="Chiudi">Close</button>
   </div>
 </dialog>
-<script type="module" src="/assets/app.js?v=c7eaf83638c8"></script></body></html>
+<script type="module" src="/assets/app.js?v=30d80e867a54"></script></body></html>

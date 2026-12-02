@@ -29,7 +29,8 @@ class Element {
 }
 const nodes=new Map<string,Element>();
 function node(id: string): Element {let value=nodes.get(id);if(!value){value=new Element();nodes.set(id,value);}return value;}
-const storage=new Map<string,string>(),copied:string[]=[];
+const savedPreferences=[['orphanwiki-language','it']] as const;
+const storage=new Map<string,string>(savedPreferences),copied:string[]=[];
 Object.assign(globalThis,{
   window:{localStorage:{getItem:(key:string)=>storage.get(key)??null,setItem:(key:string,value:string)=>storage.set(key,value)},
     navigator:{clipboard:{writeText:async(value:string)=>{copied.push(value);}}}},
@@ -76,9 +77,10 @@ editorial.configureEditorial({data:dataset,datasetFile:entry.file,loadVersion:1,
   }});
 
 await test('static imports and page references fingerprint every production asset',()=>{
-  for(const filename of ['index','creators','deorphanize','connections']) {
+  for(const filename of ['index','creators','deorphanize','connections','about']) {
     const html=fs.readFileSync(path.join(root,'web',filename+'.html'),'utf8');
-    for(const asset of ['app.js','style.css']) {
+    const assets=filename==='about'?['appearance.js','style.css']:['appearance.js','style.css','app.js'];
+    for(const asset of assets) {
       const digest=createHash('sha256').update(fs.readFileSync(path.join(root,'web/assets',asset))).digest('hex').slice(0,12);
       assert(html.includes(`assets/${asset}?v=${digest}`));
     }
@@ -299,7 +301,7 @@ await test('prompt preparation is click-only, deduplicated, Wikipedia-only and b
   assert.match(text,/Column 4: use \[Vai al passaggio\]\(<LOCAL_X_URL#:~:text=encodedQuote>\)/);
   assert.match(text,/For a source-only location .*inline code in column 4/);
   assert.equal((text.match(/^DOCUMENT D\d+/gm)||[]).length,4);assert.equal(node('llm-prompt-open').href,'https://chat.qwen.ai/');
-  await editorial.copyPrompt();assert.equal(copied.at(-1),text);assert.equal(storage.size,0);
+  await editorial.copyPrompt();assert.equal(copied.at(-1),text);assert.deepEqual([...storage],savedPreferences);
   editorial.closePrompt();assert.equal(node('llm-prompt-text').value,'');assert.equal(node('llm-prompt').open,false);
 });
 await test('invalid source checksums reject preparation without inserting error-text documents',async()=>{
@@ -402,7 +404,7 @@ await test('closing a preparation aborts pending documents and never restores st
   editorial.setConnectionCopyRequest(request());const preparation=editorial.copyConnectionPrompt();
   assert.equal(node('llm-prompt').open,true);editorial.closePrompt();release();await preparation;pendingSource=null;
   assert.equal(node('llm-prompt-text').value,'');assert.equal(node('llm-prompt').open,false);
-  assert.equal(node('llm-prompt-copy').disabled,true);assert.equal(storage.size,0);
+  assert.equal(node('llm-prompt-copy').disabled,true);assert.deepEqual([...storage],savedPreferences);
 });
 
 await test('prompt selection ranks local mentions then distinct supporting editions before the five-candidate limit',()=>{

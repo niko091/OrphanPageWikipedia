@@ -33,8 +33,6 @@ const systemTheme=window.matchMedia?.('(prefers-color-scheme: dark)');
 function applyTheme() {
   const active=theme==='system'?(systemTheme?.matches?'dark':'light'):theme;
   document.documentElement.dataset.theme=active;
-  $('theme-light-icon')!.hidden=active!=='light';
-  $('theme-dark-icon')!.hidden=active!=='dark';
   const description=t(active==='light'?'Modalità chiara: passa alla modalità scura':'Modalità scura: passa alla modalità chiara');
   $('theme-toggle')!.setAttribute('aria-label',description);
   $('theme-toggle')!.title=description;
@@ -822,18 +820,28 @@ function populateLlmProviders() {
 }
 let lastError: Error | null = null;
 function fail(cause: unknown) {const error=cause instanceof Error?cause:new Error(String(cause));lastError=error;$('status')!.hidden=false;$('status')!.textContent=t('Impossibile caricare: {error}. Esegui la pipeline dei dump e servi la cartella web tramite HTTP.',{error:t(error.message)});}
-applyTheme();applyTranslations();
-$('ui-language-toggle')!.addEventListener('click',()=>{
-  closePrompt();
-  setUILanguage(uiLanguage==='it'?'en':'it');savePreference('orphanwiki-language',uiLanguage);applyTranslations();
+function renderLanguage() {
+  applyTranslations();
   renderAuth();populateLlmProviders();
   if(data) {refreshCategoryChoices();renderDataset();}
   if(lastError)fail(lastError);
+}
+applyTranslations();
+$('ui-language-toggle')!.addEventListener('click',()=>{
+  closePrompt();
+  setUILanguage(uiLanguage==='it'?'en':'it');savePreference('orphanwiki-language',uiLanguage);renderLanguage();
 });
 $('theme-toggle')!.addEventListener('click',()=>{
   theme=document.documentElement.dataset.theme==='light'?'dark':'light';savePreference('orphanwiki-theme',theme);applyTheme();
 });
 systemTheme?.addEventListener?.('change',()=>{if(theme==='system')applyTheme();});
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted)return;
+  theme=readPreference('orphanwiki-theme',theme,['system','light','dark']);
+  const language=readPreference('orphanwiki-language',uiLanguage,['it','en']);
+  if(language===uiLanguage)applyTheme();
+  else {closePrompt();setUILanguage(language);renderLanguage();}
+});
 if($('llm-provider')!) {
   populateLlmProviders();
   $('llm-provider')!.addEventListener('change',()=>{
