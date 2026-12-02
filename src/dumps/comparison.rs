@@ -1,3 +1,5 @@
+#[cfg(feature = "cli")]
+use super::analysis::source_excluded;
 use super::DumpResult;
 #[cfg(feature = "cli")]
 use super::{
@@ -6,6 +8,9 @@ use super::{
     AnalysisOptions, ImportedGraph,
 };
 
+#[cfg(feature = "cli")]
+pub(super) const COMPARISON_RULE: &str = "cross_language_eligible_incoming_v2";
+
 /// Create the same normalized on-disk comparison indices used by the frozen
 /// implementation. Complete ordered pairs include pairs with no evidence.
 #[cfg(feature = "cli")]
@@ -13,7 +18,9 @@ pub fn comparison_schema(connection: &rusqlite::Connection) -> DumpResult<()> {
     connection.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;
         CREATE TABLE wikis(language TEXT PRIMARY KEY, metadata TEXT, page_count INTEGER);
         CREATE TABLE pages(language TEXT, id INTEGER, position INTEGER, item TEXT, title TEXT,
-            incoming INTEGER, outgoing INTEGER, data TEXT, PRIMARY KEY(language,id)) WITHOUT ROWID;
+            incoming INTEGER, outgoing INTEGER, orphan INTEGER,
+            target_eligible INTEGER, source_eligible INTEGER, data TEXT,
+            PRIMARY KEY(language,id)) WITHOUT ROWID;
         CREATE INDEX pages_by_position ON pages(language,position);
         CREATE TABLE items(language TEXT, item TEXT, id INTEGER,
             PRIMARY KEY(language,item), UNIQUE(language,id)) WITHOUT ROWID;
@@ -82,10 +89,10 @@ pub fn stage_comparison_graph(
         let meta = first_metadata(raw)?;
         approved_graph(&meta, true)?;
         let language = meta["language"].as_str().ok_or("Lingua mancante")?;
-        let bounded = signature.0 >= 128 * 1024 * 1024
-            && meta["source"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("Wikimedia SQL dumps / "));
+        let bounded = meta["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Wikimedia SQL dumps / "))
+            && (meta["dump_manifest"].is_string() || signature.0 >= 128 * 1024 * 1024);
         let read = |p: &std::path::Path| -> DumpResult<Value> {
             Ok(serde_json::from_reader(BufReader::new(
                 std::fs::File::open(p)?,
@@ -119,7 +126,7 @@ pub fn stage_comparison_graph(
         };
         let transaction = connection.transaction()?;
         let mut count = 0usize;
-        let mut insert = transaction.prepare("INSERT INTO pages VALUES(?,?,?,?,?,?,?,?)")?;
+        let mut insert = transaction.prepare("INSERT INTO pages VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
         let mut metadata = None;
         visit_ordered_json(
             BufReader::new(std::fs::File::open(&canonical)?),
@@ -139,6 +146,12 @@ pub fn stage_comparison_graph(
                     let outgoing = record["out_degree"]
                         .as_u64()
                         .ok_or("Grado uscente mancante")?;
+                    let exclusions = record["orphan_tag_exclusions"].as_array();
+                    let kinds = exclusions
+                        .iter()
+                        .flat_map(|values| values.iter())
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>();
                     insert.execute(params![
                         language,
                         id,
@@ -147,6 +160,9 @@ pub fn stage_comparison_graph(
                         record["title"].as_str().ok_or("Titolo mancante")?,
                         incoming,
                         outgoing,
+                        record["orphan"].as_bool().ok_or("Stato orfana mancante")?,
+                        kinds.is_empty(),
+                        !source_excluded(&kinds),
                         serde_json::to_string(&record)?
                     ])?;
                     count += 1;
@@ -282,7 +298,8 @@ pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
         CROSS JOIN pages lp ON lp.language=li.language AND lp.id=li.id
         CROSS JOIN pages bp ON bp.language=si.language AND bp.id=si.id
         CROSS JOIN pages bt ON bt.language=ti.language AND bt.id=ti.id
-        WHERE p.language=? AND p.id IN ({ids}) AND li.id!=p.id {references}
+        WHERE p.language=? AND p.id IN ({ids}) AND li.id!=p.id
+          AND lp.source_eligible=1 AND bp.source_eligible=1 AND bt.target_eligible=1 {references}
         ORDER BY p.id,lp.outgoing!=0,lp.title,lp.id,ti.language"
     )
 }
@@ -295,9 +312,9 @@ pub(super) fn comparison_blocks(
     mut consume: impl FnMut(&[i64]) -> DumpResult<usize>,
 ) -> DumpResult<()> {
     let sql = if eligible_only {
-        "SELECT p.id FROM pages p JOIN items i ON i.language=p.language AND i.id=p.id WHERE p.language=? AND p.incoming=0 AND p.id>? ORDER BY p.id LIMIT ?"
+        "SELECT p.id FROM pages p JOIN items i ON i.language=p.language AND i.id=p.id WHERE p.language=? AND p.orphan=1 AND p.id>? ORDER BY p.id LIMIT ?"
     } else {
-        "SELECT id FROM pages WHERE language=? AND incoming=0 AND id>? ORDER BY id LIMIT ?"
+        "SELECT id FROM pages WHERE language=? AND orphan=1 AND id>? ORDER BY id LIMIT ?"
     };
     let mut query = connection.prepare(sql)?;
     let mut after = 0i64;
@@ -479,13 +496,18 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
                         ),
                     );
                 }
-                let mut query=transaction.prepare(&format!("SELECT p.id,w.language,cp.id,cp.title,cp.incoming,a.item FROM pages p JOIN items local ON local.language=p.language AND local.item=p.item CROSS JOIN wikis w LEFT JOIN items i ON i.language=w.language AND i.item=p.item LEFT JOIN pages cp ON cp.language=i.language AND cp.id=i.id LEFT JOIN ambiguous a ON a.language=w.language AND a.item=p.item WHERE p.language=? AND p.id IN ({ids}) AND w.language!=? ORDER BY p.id,w.language"))?;
+                let mut query=transaction.prepare(&format!("SELECT p.id,w.language,cp.id,cp.title,cp.incoming,a.item,cp.target_eligible FROM pages p JOIN items local ON local.language=p.language AND local.item=p.item CROSS JOIN wikis w LEFT JOIN items i ON i.language=w.language AND i.item=p.item LEFT JOIN pages cp ON cp.language=i.language AND cp.id=i.id LEFT JOIN ambiguous a ON a.language=w.language AND a.item=p.item WHERE p.language=? AND p.id IN ({ids}) AND w.language!=? ORDER BY p.id,w.language"))?;
                 let mut rows = query.query(params![language, language])?;
                 while let Some(r) = rows.next()? {
                     let other = r.get::<_, String>(1)?;
                     let counterpart = if let Some(id) = r.get::<_, Option<i64>>(2)? {
                         let incoming = r.get::<_, u64>(4)?;
-                        json!({"language":other,"status":if incoming==0 {"orphan"}else{"non_orphan"},"page_id":id,"title":r.get::<_,String>(3)?,"in_degree":incoming})
+                        let status = match (r.get::<_, bool>(6)?, incoming) {
+                            (false, _) => "excluded_page_type",
+                            (true, 0) => "orphan",
+                            (true, _) => "non_orphan",
+                        };
+                        json!({"language":other,"status":status,"page_id":id,"title":r.get::<_,String>(3)?,"in_degree":incoming})
                     } else {
                         json!({"language":other,"status":if r.get::<_,Option<String>>(5)?.is_some(){"ambiguous_item"}else{"missing_counterpart"}})
                     };
@@ -579,7 +601,7 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
                 }
                 Ok(edge_count)
             })?;
-            metadata["comparison"] = json!({"rule":"cross_language_incoming_v1","status":"compared","reference_languages":wikis.iter().filter(|w|w.0!=language).map(|w|&w.0).collect::<Vec<_>>(),"collections":provenance,"matching_source":"local page_props.wikibase_item from SQL dumps","ambiguous_items_excluded":ambiguous,"mapped_articles":mapped,"temporal_consistency":"independent_source_specific_intervals","interpretation":"candidates for manual review, not validated recommendations"});
+            metadata["comparison"] = json!({"rule":COMPARISON_RULE,"status":"compared","reference_languages":wikis.iter().filter(|w|w.0!=language).map(|w|&w.0).collect::<Vec<_>>(),"collections":provenance,"matching_source":"local page_props.wikibase_item from SQL dumps","ambiguous_items_excluded":ambiguous,"mapped_articles":mapped,"temporal_consistency":"independent_source_specific_intervals","interpretation":"candidates for manual review, not validated recommendations"});
             transaction.execute(
                 "INSERT INTO comparison_metadata VALUES(?,?)",
                 params![language, serde_json::to_string(&metadata)?],

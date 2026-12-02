@@ -7,6 +7,123 @@ use super::{
 };
 
 #[cfg(feature = "cli")]
+pub(crate) const ORPHAN_RULE: &str = "eligible_target_zero_mainspace_incoming_v1";
+
+#[cfg(feature = "cli")]
+pub(super) fn orphan_method() -> serde_json::Value {
+    serde_json::json!({
+        "guide": "https://en.wikipedia.org/wiki/Wikipedia:Orphan",
+        "disambiguation": "page_props.disambiguation",
+        "category_labels": ORPHAN_CATEGORY_LABELS,
+        "category_membership": "direct_categorylinks_including_hidden",
+        "link_context": "unavailable_in_pagelinks_retained",
+        "selection": "eligible target with zero resolved incoming links from other mainspace pages"
+    })
+}
+
+// Exact category titles already recognized by the project, limited to explicit
+// names of page types. Broad categories such as Nomi are deliberately omitted.
+#[cfg(feature = "cli")]
+const ORPHAN_CATEGORY_LABELS: &[(&str, &str)] = &[
+    ("given names", "name_index"),
+    ("surnames", "name_index"),
+    ("prenomi", "name_index"),
+    ("cognomi", "name_index"),
+    ("prénoms", "name_index"),
+    ("patronymes", "name_index"),
+    ("cognoms", "name_index"),
+    ("prenoms", "name_index"),
+    ("sobrenomes", "name_index"),
+    ("prenomes", "name_index"),
+    ("soft redirect", "soft_redirect"),
+    ("soft redirects", "soft_redirect"),
+    ("redirect interwiki", "soft_redirect"),
+    ("interwiki soft redirects", "soft_redirect"),
+    ("set index articles", "set_index"),
+    ("lists of lists", "set_index"),
+    ("liste di liste", "set_index"),
+    ("listes de listes", "set_index"),
+    ("listas de listas", "set_index"),
+    ("llistes de llistes", "set_index"),
+];
+
+#[cfg(feature = "cli")]
+pub(super) fn source_excluded(types: &[&str]) -> bool {
+    types.iter().any(|kind| *kind != "set_index")
+}
+
+#[cfg(feature = "cli")]
+pub(super) fn memory_orphan_types(page: &serde_json::Value) -> Vec<&'static str> {
+    let mut types = Vec::new();
+    if page["disambiguation"] == true {
+        types.push("disambiguation");
+    }
+    if let Some(categories) = page["categories"].as_array() {
+        for category in categories.iter().filter_map(serde_json::Value::as_str) {
+            let label = category.replace('_', " ").to_ascii_lowercase();
+            if let Some((_, kind)) = ORPHAN_CATEGORY_LABELS
+                .iter()
+                .find(|(name, _)| *name == label)
+            {
+                if !types.contains(kind) {
+                    types.push(kind);
+                }
+            }
+        }
+    }
+    types.sort_unstable();
+    types
+}
+
+#[cfg(feature = "cli")]
+pub(super) fn sql_orphan_types(
+    source: &rusqlite::Connection,
+) -> DumpResult<std::collections::HashMap<i64, Vec<&'static str>>> {
+    let mut types = std::collections::HashMap::<i64, Vec<_>>::new();
+    let mut disambiguation = source.prepare(
+        "SELECT DISTINCT prop.page_id FROM dump_prop prop JOIN pages p ON p.id=prop.page_id
+         WHERE prop.name='disambiguation'",
+    )?;
+    for id in disambiguation.query_map([], |row| row.get::<_, i64>(0))? {
+        types.entry(id?).or_default().push("disambiguation");
+    }
+    let labels = ORPHAN_CATEGORY_LABELS
+        .iter()
+        .copied()
+        .collect::<std::collections::HashMap<_, _>>();
+    let placeholders = vec!["?"; labels.len()].join(",");
+    let mut query = source.prepare(&format!(
+        "SELECT c.source_id,lower(replace(coalesce(t.title,c.title),'_',' ')) AS label
+         FROM dump_category c LEFT JOIN dump_target t ON t.id=c.target_id
+         JOIN pages p ON p.id=c.source_id
+         WHERE (t.ns=14 OR c.title IS NOT NULL)
+           AND lower(replace(coalesce(t.title,c.title),'_',' ')) IN ({placeholders})"
+    ))?;
+    let mut rows = query.query(rusqlite::params_from_iter(labels.keys().copied()))?;
+    while let Some(row) = rows.next()? {
+        crate::runtime::check_cancelled()?;
+        let label: String = row.get(1)?;
+        let kind = labels[label.as_str()];
+        let page = types.entry(row.get(0)?).or_default();
+        if !page.contains(&kind) {
+            page.push(kind);
+        }
+    }
+    for page in types.values_mut() {
+        page.sort_unstable();
+    }
+    Ok(types)
+}
+
+#[cfg(feature = "cli")]
+fn classify_orphan(row: &mut serde_json::Value, types: &[&str]) {
+    if !types.is_empty() {
+        row["orphan"] = serde_json::json!(false);
+        row["orphan_tag_exclusions"] = serde_json::json!(types);
+    }
+}
+
+#[cfg(feature = "cli")]
 pub(super) fn analysis_rules(rules: &serde_json::Value) -> DumpResult<crate::CategoryRules> {
     use serde_json::json;
     if !rules.is_object() {
@@ -109,7 +226,9 @@ pub fn analyze_memory_graph(
             .zip(outgoing)
             .map(|(((p, c), i), o)| {
                 crate::runtime::check_cancelled()?;
-                crate::observation_row(p, &c, i, o)
+                let mut row = crate::observation_row(p, &c, i, o)?;
+                classify_orphan(&mut row, &memory_orphan_types(p));
+                Ok::<_, String>(row)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let creators = crate::initialize_creator_rows(&mut rows)?;
@@ -228,6 +347,8 @@ pub fn analyze_memory_graph(
             ("history", history_meta),
             ("unresolved_target_occurrences", json!(unresolved)),
             ("category_rule", json!("structural_specificity_v1")),
+            ("orphan_rule", json!(ORPHAN_RULE)),
+            ("orphan_method", orphan_method()),
             ("category_rules", rules.clone()),
             ("engine", json!("rust")),
             ("measures_rule", json!("creation_quality_creators_v3")),
@@ -345,6 +466,7 @@ pub fn analyze_imported_graph(
         if ids.len() != expected {
             return Err("Identità SQL incomplete".into());
         }
+        let orphan_types = sql_orphan_types(&source)?;
         let mut graph = crate::GraphAccumulator::new(titles, sql_redirects(&source)?, None)?;
         let mut categories = crate::CategoryBatchClassifier::new(
             expected,
@@ -425,12 +547,20 @@ pub fn analyze_imported_graph(
                     return Err("Ordine SQL cambiato durante l'export".into());
                 }
                 page.data["categories"] = json!(page.categories);
-                rows.push(crate::observation_row(
+                let mut row = crate::observation_row(
                     &page.data,
                     &choice,
                     incoming[position],
                     outgoing[position],
-                )?);
+                )?;
+                classify_orphan(
+                    &mut row,
+                    orphan_types
+                        .get(&page.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                rows.push(row);
                 position += 1;
             }
             crate::initialize_creator_rows(&mut rows)?;
@@ -508,6 +638,8 @@ pub fn analyze_imported_graph(
         for (key, value) in [
             ("unresolved_target_occurrences", json!(unresolved)),
             ("category_rule", json!("structural_specificity_v1")),
+            ("orphan_rule", json!(ORPHAN_RULE)),
+            ("orphan_method", orphan_method()),
             ("category_rules", rules.clone()),
             ("engine", json!("rust")),
             ("age_rule", json!("unavailable_no_approved_creation_event")),

@@ -325,6 +325,58 @@ fn publication_failure_cleans_private_records_and_preserves_existing_paths() {
 }
 
 #[test]
+fn orphan_selection_excludes_special_targets_and_any_incoming_mainspace_link() {
+    let w = Workspace::new(9);
+    w.db()
+        .execute_batch(
+            "INSERT INTO dump_prop VALUES (10,'disambiguation'),(90006,'hiddencat');
+         INSERT INTO dump_page VALUES (90006,14,0,'Soft_redirects');
+         INSERT INTO dump_target VALUES (90200,14,'Soft_redirects');
+         INSERT INTO dump_category VALUES
+            (16,NULL,'Given_names'),(19,NULL,'Set_index_articles'),
+            (25,90200,NULL),(28,NULL,'Lists_of_lists');",
+        )
+        .unwrap();
+    w.run(7, false).unwrap();
+    let bounded = w.read("result.json");
+    let mut raw = w.read("raw.json");
+    raw["pages"][0]["disambiguation"] = json!(true);
+    for (i, label) in [
+        (2, "Given_names"),
+        (3, "Set_index_articles"),
+        (5, "Soft_redirects"),
+        (6, "Lists_of_lists"),
+    ] {
+        raw["pages"][i]["categories"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(label));
+    }
+    let memory = analyze_memory_graph(&raw, &json!({}), None, None, None, false).unwrap();
+    let pages = bounded["pages"].as_array().unwrap();
+    for (index, kind) in [
+        (0, "disambiguation"),
+        (2, "name_index"),
+        (3, "set_index"),
+        (5, "soft_redirect"),
+        (6, "set_index"),
+    ] {
+        assert_eq!(pages[index]["in_degree"], 0);
+        assert_eq!(pages[index]["orphan"], false);
+        assert_eq!(pages[index]["orphan_tag_exclusions"], json!([kind]));
+        assert_eq!(
+            memory["pages"][index]["orphan_tag_exclusions"],
+            json!([kind])
+        );
+    }
+    assert_eq!(pages[1]["in_degree"], 2);
+    assert_eq!(pages[1]["orphan"], false);
+    assert_eq!(pages[4]["orphan"], true);
+    assert_eq!(memory["pages"][1]["orphan"], false);
+    assert_eq!(memory["pages"][4]["orphan"], true);
+}
+
+#[test]
 fn memory_and_bounded_analysis_preserve_the_same_complete_scientific_rows() {
     let w = Workspace::new(523);
     let raw = w.read("raw.json");

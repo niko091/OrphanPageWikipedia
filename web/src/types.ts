@@ -23,7 +23,7 @@ export interface CreatorMetadata {
 }
 export interface HistoryMetadata { status: string; language?: string; matched_pages?: number; }
 export interface DatasetMetadata {
-  language: string; complete?: boolean; demo?: boolean; kind?: string; age_rule?: string; measures_rule?: string;
+  language: string; complete?: boolean; demo?: boolean; kind?: string; age_rule?: string; measures_rule?: string; orphan_rule?: string;
   started_at: string; finished_at: string; languages?: string[]; creators?: CreatorMetadata;
   history?: HistoryMetadata; comparison_coverage?: 'complete' | 'partial';
   topics?: {status?: string};

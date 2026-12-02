@@ -484,10 +484,10 @@ pub fn analyze_file(
             export_directory(folder.parent().ok_or("Directory dati non valida")?)?;
         let source = prepared.path.join(filename);
         let meta = first_metadata(raw)?;
-        if file_signature(raw)?.0 >= 128 * 1024 * 1024
-            && meta["source"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("Wikimedia SQL dumps / "))
+        if meta["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Wikimedia SQL dumps / "))
+            && (meta["dump_manifest"].is_string() || file_signature(raw)?.0 >= 128 * 1024 * 1024)
         {
             analyze_imported_graph(raw, &source, options)?;
         } else {

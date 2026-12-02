@@ -66,7 +66,7 @@ pub fn aggregate_index(members: &[serde_json::Value]) -> DumpResult<serde_json::
         json!({"metadata":{"kind":"aggregate","language":"all","languages":languages,"complete":true,"demo":demo,
         "source":if demo {"Synthetic complete graphs"}else{"Wikimedia SQL dumps (aggregate of source-specific releases)"},
         "started_at":start,"finished_at":finish,"temporal_consistency":"independent_source_specific_intervals","observation_unit":"language_page",
-        "age_rule":common("age_rule"),"historical_age_rule":common("historical_age_rule"),"measures_rule":common("measures_rule"),"length_unit":"UTF-8 wikitext bytes"},"members":census}),
+        "age_rule":common("age_rule"),"historical_age_rule":common("historical_age_rule"),"measures_rule":common("measures_rule"),"orphan_rule":common("orphan_rule"),"length_unit":"UTF-8 wikitext bytes"},"members":census}),
     )
 }
 
@@ -265,7 +265,10 @@ pub fn comparison_filename(
             languages.sort();
             json!(languages)
         });
-    let identity = json!({"language":language,"release":release,"input":metadata["input_sha256"],"history":metadata["history"],"topics":metadata["topics"],"quality":metadata["quality"],"age_rule":metadata["age_rule"],"measures_rule":metadata["measures_rule"],"references":references});
+    let mut identity = json!({"language":language,"release":release,"input":metadata["input_sha256"],"history":metadata["history"],"topics":metadata["topics"],"quality":metadata["quality"],"age_rule":metadata["age_rule"],"measures_rule":metadata["measures_rule"],"references":references});
+    if let Some(rule) = metadata.get("orphan_rule") {
+        identity["orphan_rule"] = rule.clone();
+    }
     let mut digest = CanonicalDigest::default();
     {
         use std::io::Write;
