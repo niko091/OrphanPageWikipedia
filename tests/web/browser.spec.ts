@@ -511,6 +511,7 @@ test('hidden pages opens independent options with keyboard and mobile support', 
     const button = page.getByRole('button', {name: 'Pagine nascoste', exact: true});
     const options = page.locator('#candidate-hidden-options');
     const disambiguation = page.getByRole('checkbox', {name: 'Mostra pagine di disambiguazione', exact: true});
+    const combination = page.locator('#candidate-categories option[value="Combinazioni di 3 caratteri"]');
     const redirects = page.getByRole('checkbox', {name: 'Mostra pagine di redirect', exact: true});
     const connections = page.getByRole('checkbox', {name: 'Mostra pagine senza collegamenti possibili', exact: true});
     await expect(options).toBeHidden();
@@ -521,6 +522,7 @@ test('hidden pages opens independent options with keyboard and mobile support', 
     await expect(options.getByRole('group', {name:'Collegamenti consigliati', exact:true})).toBeVisible();
     await expect(button).toHaveAttribute('aria-expanded', 'true');
     await expect(disambiguation).not.toBeChecked();
+    await expect(combination).toHaveCount(0);
     await expect(redirects).not.toBeChecked();
     await expect(connections).not.toBeChecked();
     await expect(page.locator('#candidate-cards .candidate-card')).toHaveCount(16);
@@ -536,12 +538,14 @@ test('hidden pages opens independent options with keyboard and mobile support', 
       await page.screenshot({path:testInfo.outputPath(`hidden-${width}-${theme}.png`)});
     }
     await disambiguation.check();
+    await expect(combination).toHaveCount(1);
     await expect(redirects).not.toBeChecked();
     await expect(connections).not.toBeChecked();
     await expect(options).toBeVisible();
     await connections.check();
     await redirects.check();
     await disambiguation.uncheck();
+    await expect(combination).toHaveCount(0);
     await expect(connections).toBeChecked();
     await expect(redirects).toBeChecked();
     await page.keyboard.press('Escape');

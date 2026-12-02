@@ -1,4 +1,14 @@
 use super::*;
+use rusqlite::functions::FunctionFlags;
+use std::sync::LazyLock;
+
+// Keep in sync with characterCombinationCategory in web/src/app.ts.
+static CHARACTER_COMBINATION_CATEGORY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"^[\s_]*combinazion[ei][\s_]+di[\s_]+(?:[0-9]+[\s_]+)?(?:caratter[ei]|letter[ae]|cifr[ae])[\s_]*$",
+    )
+    .expect("valid character combination category pattern")
+});
 
 impl Census {
     pub fn query(&self, request: &PageQuery, closed: &[(String, u64, u64)]) -> DumpResult<Value> {
@@ -82,6 +92,19 @@ impl Census {
         if request.kind == "cards" {
             if !request.show_disambiguation {
                 conditions.push("p.special=0".into());
+                // Evaluate the added category rule at read time for existing collections.
+                self.db.create_scalar_function(
+                    "is_character_combination_category",
+                    1,
+                    FunctionFlags::SQLITE_DETERMINISTIC,
+                    |ctx| Ok(CHARACTER_COMBINATION_CATEGORY.is_match(ctx.get_raw(0).as_str()?)),
+                )?;
+                conditions.push(
+                    "CASE WHEN instr(p.category_fold,'combinazion')>0
+                        THEN NOT is_character_combination_category(p.category_fold)
+                        ELSE 1 END"
+                        .into(),
+                );
             }
             if !request.show_redirects {
                 conditions.push("p.redirect=0".into());

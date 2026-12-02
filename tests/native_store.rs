@@ -26,6 +26,9 @@ fn write(path: &Path, value: &Value) {
 }
 impl Fixture {
     fn new(release: &str) -> Self {
+        Self::with_categories(release, &[])
+    }
+    fn with_categories(release: &str, categories: &[(i64, &str)]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "orphanwiki-store-{}",
             orphanwiki::runtime::unique_id()
@@ -38,7 +41,8 @@ impl Fixture {
                 "sql_release":release,"history":{"status":"collected","history_release":"2026-09"},
                 "quality":{"status":"collected","content_release":"2026-10-01"},"topics":{"status":"predicted"},"measures_rule":"creation_quality_creators_v3"});
             let pages=(1..=61).chain([101,102]).map(|id|json!({"page_id":id,"title":format!("Page {id:03}"),"orphan":id<=61,
-                "category":if id==2&&language=="vec"{"Páginas de desambiguação"}else if id==2{"Paginas de desambiguac\u{0327}a\u{0303}o"}else if id==3{"Redireccions"}else{"Musica"},"length_bytes":if id==1{None}else{Some(id*10)},
+                "category":categories.iter().find(|(page_id,_)|*page_id==id).map(|(_,category)|*category)
+                    .unwrap_or(if id==2&&language=="vec"{"Páginas de desambiguação"}else if id==2{"Paginas de desambiguac\u{0327}a\u{0303}o"}else if id==3{"Redireccions"}else{"Musica"}),"length_bytes":if id==1{None}else{Some(id*10)},
                 "created_at":if id==60{Some("2026-10-01T00:00:00+02:00")}else if id==61{Some("2026-09-30T23:00:00Z")}else{None},
                 "page_created_at":(id!=1).then_some("2026-09-30T23:00:00Z"),
                 "creator_registered_at":if id==2{Some("2006-01-01T00:30:00+01:00")}else if id==101&&language=="vec"{Some("2026-01-01T00:00:00Z")}else if id==102{Some("2026-10-01T00:00:00Z")}else{None},
@@ -482,6 +486,48 @@ fn global_title_indices_avoid_sorting_and_preserve_existing_collection_queries()
     for (request, result) in expected {
         assert_eq!(db.query(&request, &[]).unwrap(), result);
     }
+    db.verify().unwrap();
+    assert_eq!(fs::read(w.db()).unwrap(), before);
+}
+
+#[test]
+fn cards_hide_character_combination_categories_until_disambiguation_is_enabled() {
+    let hidden = [
+        (6, "Combinazioni di 2 caratteri"),
+        (7, "Combinazioni di 3 caratteri"),
+        (8, "COMBINAZIONI_di_12_caratteri"),
+        (9, "Combinazioni di 4 lettere"),
+        (10, "Combinazioni di 2 cifre"),
+    ];
+    let regular = "Combinazioni di 2 caratteri nella crittografia";
+    let categories = [hidden.as_slice(), &[(11, regular)]].concat();
+    let w = Fixture::with_categories("20261001", &categories);
+    w.publish();
+    let before = fs::read(w.db()).unwrap();
+    let db = Census::open(&w.db()).unwrap();
+    let mut cards = w.request("cards");
+    assert_eq!(db.query(&cards, &[]).unwrap()["total"], 52);
+    cards.dataset = "all.json".into();
+    assert_eq!(db.query(&cards, &[]).unwrap()["total"], 104);
+    cards.dataset = w.request("cards").dataset;
+
+    for (id, category) in hidden {
+        cards.search = format!("Page {id:03}");
+        cards.category = category.into();
+        assert_eq!(db.query(&cards, &[]).unwrap()["total"], 0);
+        cards.show_disambiguation = true;
+        let result = db.query(&cards, &[]).unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["pages"][0]["category"], category);
+        cards.show_disambiguation = false;
+    }
+    cards.search.clear();
+    cards.category = regular.into();
+    assert_eq!(db.query(&cards, &[]).unwrap()["total"], 1);
+
+    let mut articles = w.request("articles");
+    articles.category = "Combinazioni di 3 caratteri".into();
+    assert_eq!(db.query(&articles, &[]).unwrap()["total"], 1);
     db.verify().unwrap();
     assert_eq!(fs::read(w.db()).unwrap(), before);
 }

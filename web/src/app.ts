@@ -412,11 +412,13 @@ const specialOrphanCategories=new Set([
   'insiemi di caratteri','set di caratteri','character sets','jeux de caracteres',
   'conjunts de caracters','conjuntos de caracteres'
 ]);
+// Keep in sync with CHARACTER_COMBINATION_CATEGORY in src/store/query.rs.
+const characterCombinationCategory=/^combinazion[ei] di (?:[0-9]+ )?(?:caratter[ei]|letter[ae]|cifr[ae])$/;
 const redirectOrphanCategories=new Set([
   'redirect','redirects','pagine di redirect','redirezioni','redireccions','redirecionamentos','redirections'
 ]);
-function orphanCategoryName(page: PageObservation): string {
-  return (page.category??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[_\s]+/g,' ').trim();
+function foldCategoryName(category: string): string {
+  return category.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[_\s]+/g,' ').trim();
 }
 // Exact category labels only; these UI filters do not infer article types.
 const nameIndexCategories=['nomi','prenomi','cognomi','given names','surnames','prénoms','patronymes','cognoms','prenoms','sobrenomes','prenomes'];
@@ -440,7 +442,7 @@ function hiddenSuggestedLink(page: PageObservation,candidate: Candidate): boolea
   if(!linkFilterIds.some(linkFilterActive))return false;
   const category=candidate.category??data.pages.find(source=>source.page_id===candidate.page_id&&pageLanguage(source)===pageLanguage(page))?.category;
   if(typeof category!=='string')return false;
-  const normalized=filterCategoryName(category),folded=orphanCategoryName({...page,category});
+  const normalized=filterCategoryName(category),folded=foldCategoryName(category);
   return Boolean(linkFilterActive('candidate-hide-link-disambiguation')&&specialOrphanCategories.has(folded)&&
       !['insiemi di caratteri','set di caratteri','character sets','jeux de caracteres','conjunts de caracters','conjuntos de caracteres'].includes(folded)||
     linkFilterActive('candidate-hide-link-names')&&nameIndexCategories.includes(normalized)||
@@ -749,7 +751,14 @@ function refreshCategoryChoices() {
     const mode=prefix==='article'?$('article-classification')?.value||'categories':'categories';
     const names=mode==='macro'?Object.keys(topicTaxonomy):mode==='topics'?[...topicDisplayNames.values()]:
       [...new Set(precomputed.reports.categories.map(row=>row.label))].sort();
-    for(const name of names)$(prefix+'-categories')!.append(new Option(name,name));
+    const hideDisambiguation=prefix==='candidate'&&!$('candidate-show-disambiguation')?.checked;
+    for(const name of names) {
+      if(hideDisambiguation) {
+        const category=foldCategoryName(data.metadata.kind==='aggregate'?name.replace(/^[A-Z0-9-]+ · /,''):name);
+        if(specialOrphanCategories.has(category)||characterCombinationCategory.test(category))continue;
+      }
+      $(prefix+'-categories')!.append(new Option(name,name));
+    }
     if(prefix==='article')for(const id of ['article-category-label','article-category-heading'])if($(id)!)$(id)!.textContent=t(mode==='macro'?'Macrotema':mode==='topics'?'Tema':'Categoria');
     if(prefix==='article') {
       $('article-category-control')!.hidden=mode==='macro';
@@ -883,7 +892,10 @@ if(deorphanizePage) {
   });
 }
 for(const id of targetFilterIds)$(id)?.addEventListener('change',()=>{
-  if(data)candidateCards();
+  if(data) {
+    if(id==='candidate-show-disambiguation')refreshCategoryChoices();
+    candidateCards();
+  }
 });
 for(const id of linkFilterIds) {
   const node=$(id);if(!node)continue;

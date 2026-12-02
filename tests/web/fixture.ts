@@ -31,7 +31,7 @@ export function prepareSite(directory: string, extraEditorialPair=false): {web: 
       pages:Array.from({length:64},(_,index)=>{
         const id=index+1;
         return {page_id:id,title:title(id),wikibase_item:`Q${id}`,length_bytes:id===1?null:100+id,
-          categories:['Categoria sintetica'],page_created_at:'2020-01-01T00:00:00Z',
+          categories:[id===33?'Combinazioni di 3 caratteri':'Categoria sintetica'],page_created_at:'2020-01-01T00:00:00Z',
           links:id<=32?[]:[title(id===64?33:id+1),...(language==='lmo'?[title(id-32)]:[]),
             ...(extraEditorialPair&&language==='lmo'&&(id===34||id===35)?[title(id-33)]:[])]};
       })};
