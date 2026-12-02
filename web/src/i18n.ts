@@ -55,7 +55,6 @@ const translations: Record<string, string> = {
   "Proposte di collegamento": "Link suggestions",
   "Anteprima locale. Le proposte sono simulate.": "Local preview. Suggestions are simulated.",
   "Pagina da modificare": "Page to edit",
-  "Modifica su Wikipedia": "Edit on Wikipedia",
   "Pagina di provenienza": "Reference page",
   "Passaggio da modificare": "Passage to edit",
   "Vai al passaggio": "Go to passage",

@@ -440,25 +440,17 @@ const outcomeLabels: Record<string,string>={
 const positiveId=(value: unknown): value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0;
 const count=(value: unknown): value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
 
-function proposalTable(row: HTMLTableRowElement, page: HTMLElement, title: string, mode: ProposalMode) {
+function proposalTable(row: HTMLTableRowElement, title: string) {
   const table=element('table',null,'compact-table proposal-table');
   const headers=table.createTHead().insertRow();
   for(const label of ['Pagina da modificare','Pagina di provenienza','Wikitesto proposto','Passaggio da modificare']) {
     const heading=element('th',t(label));heading.scope='col';headers.append(heading);
   }
   table.createTBody().append(row);
-  const scroll=element('div',null,'table-scroll');scroll.tabIndex=0;
+  const scroll=element('div',null,'table-scroll review-proposal');scroll.tabIndex=0;
   scroll.setAttribute('role','region');scroll.setAttribute('aria-label',`${t('Proposte di collegamento')} · ${title}`);
   scroll.append(table);
-  const details=element('div',null,'review-proposal');details.append(scroll);
-  if(mode==='live'&&page instanceof HTMLAnchorElement) {
-    const url=new URL('/w/index.php',page.href);
-    url.searchParams.set('title',title.replaceAll(' ','_'));url.searchParams.set('action','edit');
-    const edit=element('a',t('Modifica su Wikipedia'));
-    edit.href=url.href;edit.target=page.target;edit.rel=page.rel;
-    const actions=element('p');actions.append(edit);details.append(actions);
-  }
-  return details;
+  return scroll;
 }
 
 const readingPart=(value: unknown): value is string=>
@@ -529,7 +521,7 @@ function renderProposals(value: unknown,session: ProposalSession) {
       const pre=element('pre');pre.append(element('code',row.wikitext));edit.append(pre);
     }
     tr.append(identity,reference,edit,passage);
-    tables.set(row.source_id,proposalTable(tr,page,source.title,mode));
+    tables.set(row.source_id,proposalTable(tr,source.title));
   }
   const outcomes=new Map<number,string>();
   if(value.outcomes!==undefined) {

@@ -690,7 +690,7 @@ previewTest.describe('local Wikimedia proposals preview', () => {
     }
   });
 
-  previewTest('opens the editor for a single proposed edit without signing in', async ({page,site,traffic},testInfo) => {
+  previewTest('shows the proposed edit and reading link without signing in', async ({page,site,traffic},testInfo) => {
     let addLink=false;
     await page.route('**/api/auth/session',route=>route.fulfill({json:{enabled:true,username:null,proposals:'live'}}));
     await page.route('**/api/editorial/proposals',async route=>{
@@ -722,9 +722,8 @@ previewTest.describe('local Wikimedia proposals preview', () => {
     const passage=pair.getByRole('cell').last().getByRole('link',{name:'Go to passage'});
     await expect(passage).toHaveAttribute('href','https://vec.wikipedia.org/wiki/Voce_sintetica_035#Storia_locale:~:text=Citt%C3%A0%2C%20ieri%20%2D%20oggi');
     await expect(passage).toHaveAttribute('target','_blank');
-    const edit=pair.getByRole('link',{name:'Edit on Wikipedia'});
-    await expect(edit).toHaveAttribute('href','https://vec.wikipedia.org/w/index.php?title=Voce_sintetica_035&action=edit');
-    await expect(edit).toHaveAttribute('target','_blank');
+    await expect(dialog.getByRole('link',{name:'Edit on Wikipedia'})).toHaveCount(0);
+    await expect(dialog.locator('a[href*="action=edit"]')).toHaveCount(0);
     await expect(dialog.locator('#proposal-status')).toBeEmpty();
     await expect(dialog.locator('#proposal-review-status')).toBeHidden();
     await expect(pair.getByRole('button',{name:'Fixed'})).toBeDisabled();
@@ -732,7 +731,7 @@ previewTest.describe('local Wikimedia proposals preview', () => {
     for(const width of [1280,390]) {
       await page.setViewportSize({width,height:844});
       await page.locator('html').evaluate(node=>{node.dataset.theme='dark';});
-      await expect(edit).toBeInViewport();
+      await expect(dialog.getByRole('button',{name:'Close'})).toBeInViewport();
       await dialog.screenshot({path:testInfo.outputPath(`anonymous-proposal-${width}.png`)});
     }
     await dialog.getByRole('button',{name:'Close'}).click();
