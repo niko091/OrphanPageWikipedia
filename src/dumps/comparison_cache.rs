@@ -7,7 +7,7 @@ use super::{
 };
 
 #[cfg(feature = "cli")]
-pub(super) const COMPARISON_CACHE_RULE: &str = "verified_graph_and_ordered_pairs_v1";
+pub(super) const COMPARISON_CACHE_RULE: &str = "verified_graph_and_ordered_pairs_v2";
 
 #[cfg(feature = "cli")]
 #[derive(Clone)]
@@ -164,8 +164,13 @@ pub fn compare_files(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let current = if let Some(bytes) = &original {
-            let record: Value = serde_json::from_slice(bytes)?;
+        let record = original
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?;
+        let current = if let Some(record) =
+            record.filter(|record| record["format"] != "verified_graph_and_ordered_pairs_v1")
+        {
             let name = record["file"].as_str().ok_or("Nome cache mancante")?;
             if record["format"] != COMPARISON_CACHE_RULE
                 || name.len() != 39
@@ -451,7 +456,7 @@ pub fn seed_comparison_pairs(
             };
             let metadata = first_metadata(path)?;
             let comparison = &metadata["comparison"];
-            if comparison["rule"] != "cross_language_incoming_v1"
+            if comparison["rule"] != super::comparison::COMPARISON_RULE
                 || comparison["status"] != "compared"
                 || metadata["input_sha256"] != wiki["input_sha256"]
             {
@@ -588,12 +593,12 @@ pub fn seed_comparison_pairs(
                 |r| r.get::<_, usize>(0),
             )?;
             let orphans = transaction.query_row(
-                "SELECT COUNT(*) FROM pages WHERE language=? AND incoming=0",
+                "SELECT COUNT(*) FROM pages WHERE language=? AND orphan=1",
                 [language],
                 |r| r.get::<_, usize>(0),
             )?;
             if staged.count!=count || transaction.query_row("SELECT COUNT(*) FROM seed_seen",[],|r|r.get::<_,usize>(0))?!=orphans
-            || transaction.query_row("SELECT 1 FROM seed_seen s LEFT JOIN pages p ON p.language=? AND p.id=s.id WHERE p.id IS NULL OR p.incoming!=0 LIMIT 1",[language],|r|r.get::<_,i64>(0)).optional()?.is_some() {return Err("Censimento precedente delle orfane incompleto".into());}
+            || transaction.query_row("SELECT 1 FROM seed_seen s LEFT JOIN pages p ON p.language=? AND p.id=s.id WHERE p.id IS NULL OR p.orphan!=1 LIMIT 1",[language],|r|r.get::<_,i64>(0)).optional()?.is_some() {return Err("Censimento precedente delle orfane incompleto".into());}
             let invalid=transaction.query_row("SELECT 1 FROM seed_edges s
                 LEFT JOIN pages lp ON lp.language=? AND lp.id=s.source
                 LEFT JOIN pages bp ON bp.language=s.reference AND bp.id=s.reference_source
@@ -603,7 +608,7 @@ pub fn seed_comparison_pairs(
                 LEFT JOIN items ti ON ti.language=? AND ti.id=s.target
                 LEFT JOIN items ri ON ri.language=s.reference AND ri.id=s.reference_target AND ri.item=ti.item
                 LEFT JOIN edges e ON e.language=s.reference AND e.target=s.reference_target AND e.source=s.reference_source
-                WHERE lp.id IS NULL OR bp.id IS NULL OR bt.id IS NULL OR si.id IS NULL OR ri.id IS NULL OR e.source IS NULL OR s.target=s.source OR lp.title!=s.title OR lp.outgoing!=s.outgoing OR bp.title!=s.source_title OR bt.title!=s.target_title LIMIT 1",params![language,language,language],|r|r.get::<_,i64>(0)).optional()?.is_some();
+                WHERE lp.id IS NULL OR bp.id IS NULL OR bt.id IS NULL OR si.id IS NULL OR ri.id IS NULL OR e.source IS NULL OR s.target=s.source OR lp.source_eligible!=1 OR bp.source_eligible!=1 OR bt.target_eligible!=1 OR lp.title!=s.title OR lp.outgoing!=s.outgoing OR bp.title!=s.source_title OR bt.title!=s.target_title LIMIT 1",params![language,language,language],|r|r.get::<_,i64>(0)).optional()?.is_some();
             if invalid || file_signature(path)? != staged.signature {
                 return Err("Evidenze precedenti incoerenti con i grafi verificati".into());
             }

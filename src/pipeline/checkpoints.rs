@@ -437,6 +437,7 @@ pub(super) fn current_publication(
                 || meta["topics"]["model"] != *expected.model
                 || meta["topics"]["status"] != "predicted"
                 || meta["category_rules"] != *expected.rules
+                || meta["orphan_rule"] != dumps::ORPHAN_RULE
             {
                 return Ok(false);
             }

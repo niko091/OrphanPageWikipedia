@@ -185,6 +185,10 @@ pub(super) fn collection_workflow(
         "categories_sha256":dumps::file_sha256(&options.root.join("config/categories.json"))?,
         "quality_sha256":dumps::file_sha256(&options.root.join("config/quality.json"))?});
     let hash = dumps::canonical_json_sha256(&identity)?;
+    // Keep ownership/checkpoint paths tied to acquisition. A changed analysis
+    // rule invalidates prepared publications without discarding verified imports.
+    let mut publication_identity = identity.clone();
+    publication_identity["orphan_rule"] = json!(dumps::ORPHAN_RULE);
     let parent = destination
         .parent()
         .ok_or("Directory del database mancante")?;
@@ -237,7 +241,7 @@ pub(super) fn collection_workflow(
             })
             .ok()
             .as_ref()
-            == Some(&identity)
+            == Some(&publication_identity)
     {
         steps.log("REUSE collection: published database matches releases and configuration")?;
         cleanup()?;
@@ -271,7 +275,8 @@ pub(super) fn collection_workflow(
     } else {
         (|| -> PipelineResult<bool> {
             let saved = read_json(&ready_path)?;
-            Ok(saved["identity"] == identity && saved["files"] == publication_files(&private)?)
+            Ok(saved["identity"] == publication_identity
+                && saved["files"] == publication_files(&private)?)
         })()
         .unwrap_or(false)
     };
@@ -296,14 +301,14 @@ pub(super) fn collection_workflow(
         workflow(&private, steps)?;
         dumps::DumpClient::<dumps::WikimediaHttp>::write_json(
             &ready_path,
-            &json!({"identity":identity,"files":publication_files(&private)?}),
+            &json!({"identity":publication_identity,"files":publication_files(&private)?}),
         )?;
     }
     clear_collection_area(&private.import_dir, "imports", &identity)?;
     clear_collection_area(&private.work_dir, "staging", &identity)?;
     steps.log("CLEANUP removed graphs, supplements and caches before publication")?;
     steps.log("PUBLISH complete collection database atomically")?;
-    crate::store::publish(&private.output_dir, destination, &identity)?;
+    crate::store::publish(&private.output_dir, destination, &publication_identity)?;
     cleanup()?;
     steps.log("PUBLISHED collection, cleaned up dumps and staging files")?;
     Ok(())
@@ -757,7 +762,7 @@ pub(super) fn workflow(options: &PipelineOptions, steps: &mut impl Steps) -> Pip
         let plain = options.output_dir.join(format!("{stem}.json"));
         let output = if plain.exists() {
             let parent = graphs[0].parent().ok_or("Directory input mancante")?;
-            let mut identity = json!({"graph":dumps::file_sha256(&graphs[0])?,"rules":rules});
+            let mut identity = json!({"graph":dumps::file_sha256(&graphs[0])?,"rules":rules,"orphan_rule":dumps::ORPHAN_RULE});
             for suffix in ["history", "quality", "topics"] {
                 let file = parent.join(format!("{language}-{suffix}.json"));
                 if file.is_file() {

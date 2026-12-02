@@ -89,6 +89,8 @@ mod analysis;
 #[cfg(feature = "cli")]
 pub use analysis::{analyze_imported_graph, analyze_memory_graph, AnalysisOptions};
 #[cfg(feature = "cli")]
+pub(crate) use analysis::ORPHAN_RULE;
+#[cfg(feature = "cli")]
 mod comparison;
 #[cfg(feature = "cli")]
 use comparison::approved_graph;

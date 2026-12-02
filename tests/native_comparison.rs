@@ -75,6 +75,58 @@ fn census(db: &Connection, table: &str) -> usize {
 }
 
 #[test]
+fn comparison_keeps_raw_edges_and_only_suggests_eligible_sources_and_targets() {
+    let w = Workspace::new();
+    let mut db = Connection::open("").unwrap();
+    comparison_schema(&db).unwrap();
+    let mut local = graph("vec", &[(2, vec![7])], 7);
+    let mut reference = graph(
+        "lmo",
+        &[(2, vec![1]), (3, vec![1]), (4, vec![1]), (5, vec![1, 6])],
+        7,
+    );
+    let set = |graph: &mut Value, page_id, field: &str, value| {
+        let page = graph["pages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|page| page["page_id"] == page_id)
+            .unwrap();
+        page[field] = value;
+    };
+    set(&mut local, 2, "disambiguation", json!(true));
+    set(&mut local, 6, "categories", json!(["Given names"]));
+    set(&mut reference, 3, "disambiguation", json!(true));
+    set(
+        &mut reference,
+        4,
+        "categories",
+        json!(["Set index articles"]),
+    );
+    w.stage(&mut db, &local);
+    w.stage(&mut db, &reference);
+    match_comparison(&mut db).unwrap();
+    assert_eq!(census(&db, "edges"), 6);
+    let record = candidate(&db, "vec", 1);
+    assert_eq!(record["candidate_count"], 2);
+    let suggestions = record["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| page["page_id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(suggestions, vec![4, 5]);
+    let rejected: i64 = db
+        .query_row(
+            "SELECT count(*) FROM candidates WHERE language='vec' AND id IN (2,6,7)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rejected, 0);
+}
+
+#[test]
 fn marked_collection_publication_skips_duplicate_transports_and_keeps_scientific_exports() {
     let w = Workspace::new();
     let mut db = Connection::open("").unwrap();

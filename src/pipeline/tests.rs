@@ -144,6 +144,7 @@ impl FakeSteps {
             let mut metadata = graph["metadata"].clone();
             metadata["age_rule"] = json!(dumps::HISTORY_RULE);
             metadata["measures_rule"] = json!("creation_quality_creators_v3");
+            metadata["orphan_rule"] = json!(dumps::ORPHAN_RULE);
             metadata["category_rules"] =
                 read_json(&self.root.join("config/categories.json")).unwrap();
             metadata["topics"] =
@@ -705,6 +706,42 @@ fn relational_cleanup_rejects_manifest_paths_outside_the_work_area() {
         std::fs::read_to_string(outside).unwrap(),
         "existing research"
     );
+}
+
+#[test]
+fn obsolete_orphan_rule_reruns_analysis_using_verified_imports_and_supplements() {
+    let mut f = Fixture::new();
+    f.run().unwrap();
+    let manifest = read_json(&f.options.output_dir.join("manifest.json")).unwrap();
+    let previous = f
+        .options
+        .output_dir
+        .join(manifest[0]["file"].as_str().unwrap());
+    let mut census = read_json(&previous).unwrap();
+    census["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("orphan_rule");
+    write(&previous, &census);
+    let previous_bytes = std::fs::read(&previous).unwrap();
+
+    f.reset();
+    f.run().unwrap();
+    assert_eq!(
+        f.steps
+            .calls
+            .iter()
+            .map(|args| args[0].as_str())
+            .collect::<Vec<_>>(),
+        ["analyze"]
+    );
+    assert_eq!(std::fs::read(&previous).unwrap(), previous_bytes);
+    let manifest = read_json(&f.options.output_dir.join("manifest.json")).unwrap();
+    let latest = manifest.as_array().unwrap().last().unwrap();
+    let metadata =
+        dumps::first_metadata(&f.options.output_dir.join(latest["file"].as_str().unwrap()))
+            .unwrap();
+    assert_eq!(metadata["orphan_rule"], dumps::ORPHAN_RULE);
 }
 
 #[test]
