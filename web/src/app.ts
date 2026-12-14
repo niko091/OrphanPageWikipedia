@@ -13,6 +13,9 @@ import {isRecord,validEditorialRanking} from './validation.js';
 import {calculateReport, setCalculator} from './reports.js';
 
 declare const nativeModuleUrl: string;
+declare const topicLabels: readonly string[];
+let publication='';
+let curvesLoading=false;
 const [,,routeLanguage,routePageID]=window.location.pathname.split('/');
 const datasetSection=deorphanizePage?'deorphanize':creatorsPage?'creators':'articles';
 const llmProviders: Record<string, Provider> = {
@@ -275,6 +278,10 @@ async function scoreProfile(edits: RecentEdit[], version: number) {
   const enriched=await observedTopics(edits,version);
   if(version!==profileRequestVersion||!enriched||!data)return;
   if(!enriched.some(edit=>edit.topic_labels?.length))throw new Error('Nessuna delle ultime 100 modifiche nelle Wikipedie analizzate ha temi utilizzabili nelle ultime raccolte disponibili.');
+  const bindings: DashboardModule=await import(nativeModuleUrl);
+  await bindings.default();
+  if(version!==profileRequestVersion)return;
+  setCalculator(bindings.calculate);
   const report=calculateReport<InterestReport>('interests',{edits:enriched,candidates:[],aggregate:data.metadata.kind==='aggregate'});
   explorer.setProfileEdits(enriched);
   $('profile-sort-option')!.disabled=false;
@@ -374,7 +381,7 @@ async function hydrateVisibleCards(requests: VisibleCardRequest[],request: numbe
       try {
         const transport=snapshot.card_transports?.[pageLanguage(page)];
         if(!transport)throw new Error('Osservazioni compatte non valide');
-        const payload=await readVisibleCard(`${transport.directory}/${page.page_id}.json`,signal);
+        const payload=snapshot.visible_cards?snapshot.visible_cards[pageKey(page)]:await readVisibleCard(`${transport.directory}/${page.page_id}.json`,signal);
         if(!current())return;
         if(!isRecord(payload)||!isRecord(payload.page)||!isRecord(payload.candidate_record))throw new Error('Osservazioni compatte non valide');
         const fullPage=payload.page,fullRecord=payload.candidate_record;
@@ -715,22 +722,25 @@ async function load(entry: ManifestEntry, guestVote?: GuestVote) {
       $('candidate-search')!.value=guestVote.title;
     }
   }
-  const summary=await readSummary(entry,signal);
-  if(version!==loadVersion)return;
-  precomputed=summary;
-  let next: Dataset={metadata:summary.metadata,pages:[],link_candidates:{}};
-  if(connectionsPage) {
-    next=await readConnections(entry,routePageID,signal);
+  curvesLoading=false;
+  const editorial=deorphanizePage||connectionsPage;
+  datasetFile=entry.file;
+  if(editorial)resetReviews();
+  try {
+    const [summary,detail]=await Promise.all([
+      readSummary(entry,signal,publication,$('chart-type')?.value==='cumulative'),
+      connectionsPage?readConnections(entry,routePageID,signal):undefined,
+      editorial?loadSharedReviews(signal):undefined,
+    ]);
     if(version!==loadVersion)return;
+    precomputed=summary;
+    data=detail??{metadata:summary.metadata,pages:[],link_candidates:{}};
+  } catch(error) {
+    if(signal.aborted||version!==loadVersion)return;
+    throw error;
   }
-  if(!next)return;
-  data=next; datasetFile=entry.file; connectionOffset=0;
+  connectionOffset=0;
   datasetLinks(entry);
-  if(deorphanizePage||connectionsPage) {
-    resetReviews();
-    await loadSharedReviews();
-    if(version!==loadVersion)return;
-  }
   refreshCategoryChoices();
   if($('profile-apply'))$('profile-apply')!.disabled=false;
   lastError=null;
@@ -803,7 +813,30 @@ function renderDataset() {
   }
   renderCharts();articleList();creatorList();
 }
+async function loadCurves(entry: ManifestEntry,signal: AbortSignal) {
+  curvesLoading=true;
+  try {
+    const full=await readSummary(entry,signal,publication,true);
+    if(signal.aborted)return;
+    if(full.census_page_count!==precomputed.census_page_count||
+       canonicalJSON(full.metadata)!==canonicalJSON(precomputed.metadata))throw new Error('Riepilogo non valido');
+    precomputed=full;
+    if($('chart-type')?.value==='cumulative')renderCharts();
+  } catch(error) {
+    if(!signal.aborted&&$('chart-type')?.value==='cumulative') {
+      $('chart-type')!.value='percent';
+      renderCharts();
+      fail(error);
+    }
+  } finally {if(!signal.aborted)curvesLoading=false;}
+}
 function renderCharts() {
+  if(document.body.dataset.loading==='true')return;
+  if(!curvesLoading&&$('chart-type')?.value==='cumulative'&&
+    Object.values(precomputed.reports.numeric).some(metric=>metric.available&&metric.groups.some(group=>group.known&&!group.cumulative))) {
+    const entry=selectedEntry();
+    if(entry)void loadCurves(entry,datasetController.signal);
+  }
   if(creatorsPage) {creatorCharts();historyCharts();}
   else {
     categories();
@@ -952,14 +985,16 @@ configureEditorial({
 });
 export const dashboardReady=(async()=>{
   const guestVote=deorphanizePage?takeGuestVote():null;
-  await loadAuth();
-  const bindings: DashboardModule = await import(nativeModuleUrl);
-  await bindings.default();setCalculator(bindings.calculate);
-  for(const label of calculateReport<string[]>('taxonomy',null)) {
+  const session=loadAuth().catch(()=>{
+    authEnabled=false;authError='Accesso Wikimedia non disponibile al momento. Riprova.';renderAuth();
+  });
+  for(const label of topicLabels) {
     const separator=label.indexOf('.'),parent=label.slice(0,separator),child=label.slice(separator+1);
     (topicTaxonomy[parent]??=[]).push(child);topicDisplayNames.set(label,parent+' · '+child);
   }
-  const response=await fetch('/data/manifest.json',{cache:'no-store'});if(!response.ok)throw new Error('Nessuna raccolta presente');
+  const response=await fetch('/data/manifest.json');
+  if(!response.ok)throw new Error('Nessuna raccolta presente');
+  publication=response.headers.get('x-collection-sha256')??'';
   const entries=validateManifest(await response.json()).filter(entry=>!entry.demo).sort((a,b)=>b.date.localeCompare(a.date)||
     (b.published_at??'').localeCompare(a.published_at??'')||b.file.localeCompare(a.file));if(!entries.length)throw new Error('Nessuna raccolta reale presente');
   datasetEntries=entries;
@@ -967,6 +1002,7 @@ export const dashboardReady=(async()=>{
     if(!/^[a-zA-Z0-9_.-]+\.json$/.test(entry.file))throw new Error('Nome dataset non valido');
   }
   const matching=routeLanguage?languageEntries(routeLanguage)[0]:undefined;
+  if(deorphanizePage||connectionsPage)await session;
   const resumedVote=guestVote&&matching?.file===guestVote.dataset?guestVote:null;
   if(guestVote) {
     if(resumedVote&&authUsername)await finishGuestVote(resumedVote);

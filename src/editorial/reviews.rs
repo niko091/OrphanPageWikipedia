@@ -3,7 +3,7 @@ use super::*;
 impl ReviewApplication {
     pub(super) fn data_json(&self, relative: &Path, missing: ReviewError) -> ReviewResult<Value> {
         let path = relative.to_str().ok_or_else(ReviewError::invalid)?;
-        let census = crate::store::Census::open(&self.collection_database)
+        let census = crate::store::Census::open_published(&self.collection_database)
             .map_err(|_| ReviewError::unavailable())?;
         census.resource(path).map_err(|_| missing)
     }

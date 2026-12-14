@@ -50,6 +50,7 @@ export interface Dataset {
   metadata: DatasetMetadata; pages: PageObservation[];
   format?: string; census_page_count?: number;
   link_candidates?: Record<string, CandidateRecord>; biographies?: unknown;
+  visible_cards?: Record<string,unknown>;
   card_transports?: Record<string, CardTransport>;
 }
 export interface ManifestEntry {
@@ -93,7 +94,7 @@ export interface ProfilesReport {
 }
 export interface NumericGroup {
   total: number; known: number; missing: number; median: number | null;
-  counts: number[]; percentages: (number | null)[]; cumulative: [number, number][];
+  counts: number[]; percentages: (number | null)[]; cumulative?: [number, number][];
 }
 export interface NumericReport {
   known: number; available: boolean; groups: NumericGroup[]; count_max: number;

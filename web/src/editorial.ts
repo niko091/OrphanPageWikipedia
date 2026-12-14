@@ -138,10 +138,10 @@ function withReviewTooltip(control: HTMLSpanElement | HTMLButtonElement,review: 
   wrapper.append(control,tooltip);
   return wrapper;
 }
-async function readReviews(dataset: string): Promise<Map<string,EditorialReview>> {
+async function readReviews(dataset: string,signal?: AbortSignal): Promise<Map<string,EditorialReview>> {
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);
   try {
-    const response=await fetch('/api/reviews?dataset='+encodeURIComponent(dataset),{cache:'no-store',credentials:'omit',signal:controller.signal});
+    const response=await fetch('/api/reviews?dataset='+encodeURIComponent(dataset),{cache:'no-store',credentials:'omit',signal:signal?AbortSignal.any([signal,controller.signal]):controller.signal});
     if(!response.ok)throw new Error('Valutazioni condivise non disponibili');
     const payload: unknown=await response.json();
     if(!isRecord(payload)||payload.format!=='editorial_reviews_v1'||!Array.isArray(payload.reviews))throw new Error('Valutazioni condivise non valide');
@@ -154,10 +154,10 @@ async function readReviews(dataset: string): Promise<Map<string,EditorialReview>
     return reviews;
   } finally {clearTimeout(timer);}
 }
-export async function loadSharedReviews(): Promise<void> {
+export async function loadSharedReviews(signal?: AbortSignal): Promise<void> {
   const version=editorialContext.loadVersion,file=editorialContext.datasetFile,request=++reviewReadVersion;
   try {
-    const reviews=await readReviews(file);
+    const reviews=await readReviews(file,signal);
     if(version!==editorialContext.loadVersion||file!==editorialContext.datasetFile||request!==reviewReadVersion)return;
     editorialReviews=reviews;reviewsAvailable=true;
     const status=$('review-service-status');

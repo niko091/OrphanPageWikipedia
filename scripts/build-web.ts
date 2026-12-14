@@ -47,7 +47,7 @@ async function prepareModule(name: string, ancestors: Set<string> = new Set()): 
   if (cached !== undefined) return cached;
   if (ancestors.has(name)) throw new Error(`Circular browser module dependency: ${name}`);
   const source = await readFile(new URL(name, assets), 'utf8');
-  const dependencies = [...source.matchAll(/from '(\.\/([a-z-]+\.js))';/g)];
+  const dependencies = [...source.matchAll(/from '(\.\/([a-z0-9-]+\.js))';/g)];
   let compiled = source;
   for (const dependency of dependencies) {
     const child = await prepareModule(dependency[2], new Set([...ancestors, name]));
@@ -59,8 +59,26 @@ async function prepareModule(name: string, ancestors: Set<string> = new Set()): 
 }
 const appPath = new URL('app.js', assets);
 const compiled = (await prepareModule('app.js')).replace(/^['"]use strict['"];\s*/, '');
-await writeFile(appPath, `'use strict';\nconst nativeModuleUrl='./native/dashboard.js?v=${digest(bindings)}';\n${compiled}`);
+// Use the very same labels as the Rust calculator without fetching Wasm
+// just to populate the menus. The profile still runs the native calculator.
+const {labels} = JSON.parse(await readFile(new URL('config/topics.json',root),'utf8'));
+if (!Array.isArray(labels) || labels.length !== 64 || labels.some(label=>typeof label!=='string')) throw new Error('Invalid topic taxonomy');
+await writeFile(appPath, `'use strict';\nconst topicLabels=${JSON.stringify(labels)};\nconst nativeModuleUrl='./native/dashboard.js?v=${digest(bindings)}';\n${compiled}`);
 await copyFile(new URL('web/src/style.css', root), new URL('style.css', assets));
+
+// Let the HTML parser discover dependencies and the live manifest together.
+modules.delete('app.js');
+const hints = [
+  '<link rel="preload" href="/data/manifest.json" as="fetch" crossorigin>',
+  ...Array.from(modules, ([name,source]) =>
+    `<link rel="modulepreload" href="/assets/${name}?v=${digest(source)}">`),
+].join('\n');
+for (const page of pages) {
+  const path = new URL(`web/${page}`,root);
+  const html = await readFile(path,'utf8');
+  await writeFile(path,html.replace(/(?:<!-- preload -->[\s\S]*?<!-- end preload -->)?<\/head>/,
+    `<!-- preload -->\n${hints}\n<!-- end preload --></head>`));
+}
 
 for (const asset of ['app.js', 'appearance.js', 'style.css']) {
   const version = digest(await readFile(new URL(asset, assets)));

@@ -401,4 +401,8 @@ export function savePreference(key: string, value: string) {
   try {window.localStorage.setItem(key,value);} catch { /* Preferences still work without storage. */ }
 }
 export function setUILanguage(value: 'it' | 'en'): void {uiLanguage=value;}
-export const number = (value: number | null | undefined) => value == null ? '—' : new Intl.NumberFormat(locale(), {maximumFractionDigits: 1}).format(value);
+const numbers = {
+  it:new Intl.NumberFormat('it-IT',{maximumFractionDigits:1}),
+  en:new Intl.NumberFormat('en-GB',{maximumFractionDigits:1}),
+};
+export const number = (value: number | null | undefined) => value == null ? '—' : numbers[uiLanguage].format(value);

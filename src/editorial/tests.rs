@@ -795,6 +795,27 @@ fn static_files_stream_and_paths_cannot_escape_web_root() {
         .build()
         .unwrap();
     runtime.block_on(async {
+        std::fs::create_dir_all(f.app.web_root.join("assets")).unwrap();
+        std::fs::write(f.app.web_root.join("assets/test.js"), "abc").unwrap();
+        for (version, policy) in [
+            ("ba7816bf8f01", "public, max-age=31536000, immutable"),
+            ("000000000000", "no-store"),
+        ] {
+            let response = serve_file(
+                &f.app.web_root,
+                Request::builder()
+                    .uri(format!("/assets/test.js?v={version}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], policy);
+            assert_eq!(
+                to_bytes(response.into_body(), 100).await.unwrap().as_ref(),
+                b"abc"
+            );
+        }
         for (path, html) in [
             ("/", "<h1>Dashboard</h1>"),
             ("/articles/vec", "<h1>Dashboard</h1>"),

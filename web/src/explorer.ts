@@ -31,6 +31,7 @@ export async function submitCardVote(receipt: VoteReceipt,positive: boolean | nu
 interface RemoteList {
   key: string; offset: number; total: number; pages: PageObservation[]; creators: CreatorRow[];
   records: Record<string,CandidateRecord>; transports: Record<string,CardTransport>;
+  cards?: Record<string,unknown>;
   votes: Map<string,CardVote>;
 }
 
@@ -73,6 +74,8 @@ function resetRemoteList() {
   ++remoteVersion;remoteController.abort();remoteList=null;remoteProfileEdits=[];
   remoteQueryKey='';remoteOffset=0;paginationFocus=false;
   returningCardOffset=0;
+  // Do not leave another edition's list visible while its replacement is in flight.
+  for(const id of ['article-rows','creator-rows','candidate-cards'])$(id)?.replaceChildren();
   for(const prefix of ['article','creator','candidate'] as const) {
     const previous=$(prefix+'-previous'),pages=$(prefix+'-pages'),more=$(prefix+'-more') as HTMLButtonElement | null;
     if(previous)previous.hidden=true;
@@ -152,7 +155,7 @@ async function loadDatabaseList(kind: RemoteKind,render: ()=>void): Promise<void
   const more=$(prefix+'-more' as keyof UIElements) as HTMLButtonElement;
   const info=$(prefix+'-info' as keyof UIElements)!;
   function display(list: RemoteList) {
-    context.data.pages=list.pages;context.data.link_candidates=list.records;context.data.card_transports=list.transports;
+    context.data.pages=list.pages;context.data.link_candidates=list.records;context.data.card_transports=list.transports;context.data.visible_cards=list.cards;
     if(kind==='creators')context.setCreators(list.creators);
     remoteRendering=true;
     try {render();} finally {remoteRendering=false;}
@@ -202,6 +205,11 @@ async function loadDatabaseList(kind: RemoteKind,render: ()=>void): Promise<void
       } else validateDataset(member);
       next.pages.push(...member.pages);Object.assign(next.records,member.link_candidates);Object.assign(next.transports,payload.card_transports);
       if(new Set(next.pages.map(context.pageKey)).size!==next.pages.length)throw new Error('Indice degli articoli non valido');
+      if(kind==='cards'&&payload.visible_cards!==undefined) {
+        if(!isRecord(payload.visible_cards)||Object.keys(payload.visible_cards).length!==next.pages.length)
+          throw new Error('Osservazioni compatte non valide');
+        next.cards=payload.visible_cards;
+      }
       const voting=payload.orphan_voting;
       if(kind==='cards'&&isRecord(voting)) {
         for(const page of next.pages) {

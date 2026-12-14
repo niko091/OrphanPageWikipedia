@@ -87,7 +87,7 @@ await test('static imports and page references fingerprint every production asse
   }
   for(const file of fs.readdirSync(path.join(root,'web/src')).filter(file=>file.endsWith('.ts'))) {
     const compiled=fs.readFileSync(path.join(root,'web/assets',file.replace(/\.ts$/,'.js')),'utf8');
-    for(const match of compiled.matchAll(/from '\.\/([a-z-]+\.js)\?v=([a-f0-9]+)'/g)) {
+    for(const match of compiled.matchAll(/from '\.\/([a-z0-9-]+\.js)(?:\?v=([a-f0-9]+))?'/g)) {
       const digest=createHash('sha256').update(fs.readFileSync(path.join(root,'web/assets',match[1]))).digest('hex').slice(0,12);
       assert.equal(match[2],digest,match[1]);
     }

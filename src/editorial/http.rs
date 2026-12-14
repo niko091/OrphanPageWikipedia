@@ -20,7 +20,7 @@ pub(super) async fn page_query(
     match tokio::task::spawn_blocking(move || {
         // Ordering uses the review snapshot explicitly loaded by this browser;
         // filtering must not silently refresh shared workflow state.
-        let mut result = crate::store::Census::open(&app.collection_database)?
+        let mut result = crate::store::Census::open_published(&app.collection_database)?
             .query(&query, &query.closed_pairs)?;
         if let Some(access) = vote_access {
             super::votes::attach(&app.database, &access, &query, &mut result);
@@ -151,16 +151,11 @@ pub(super) async fn static_file(
         }
         let path = request.uri().path().trim_start_matches("/data/").to_owned();
         let head = request.method() == Method::HEAD;
-        return match tokio::task::spawn_blocking(move || {
-            app.data_json(
-                Path::new(&path),
-                ReviewError::new(StatusCode::NOT_FOUND, "Risorsa non disponibile"),
-            )
-        })
-        .await
+        let query = request.uri().query().unwrap_or("").to_owned();
+        return match tokio::task::spawn_blocking(move || published_resource(&app, &path, &query))
+            .await
         {
-            Ok(Ok(value)) => {
-                let mut result = response(StatusCode::OK, value);
+            Ok(Ok(mut result)) => {
                 if head {
                     *result.body_mut() = Body::empty();
                 }
@@ -174,6 +169,67 @@ pub(super) async fn static_file(
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
+}
+
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+fn published_resource(app: &ReviewApplication, path: &str, query: &str) -> ReviewResult<Response> {
+    let census = crate::store::Census::open_published(&app.collection_database)
+        .map_err(|_| ReviewError::unavailable())?;
+    let publication = census
+        .publication_hash()
+        .map_err(|_| ReviewError::unavailable())?;
+    let mut value = census
+        .resource(path)
+        .map_err(|_| ReviewError::new(StatusCode::NOT_FOUND, "Risorsa non disponibile"))?;
+    // A report may be rebuilt under the same name (e.g. cohort refresh).
+    // Only the exact publication advertised by the live manifest can be cached.
+    let mut cache = "no-store";
+    if let Some((view @ ("view=initial-v1" | "view=full-v1"), version)) =
+        query.split_once("&publication=")
+    {
+        if version != publication {
+            return Err(ReviewError::new(
+                StatusCode::CONFLICT,
+                "Raccolta aggiornata",
+            ));
+        }
+        if value["format"] != "dashboard_summary_v1" {
+            return Err(ReviewError::invalid());
+        }
+        cache = IMMUTABLE;
+        value
+            .as_object_mut()
+            .ok_or_else(ReviewError::invalid)?
+            .remove("article_preview");
+        if view == "view=initial-v1" {
+            // The initial histograms do not use the full cumulative curves.
+            let metrics = value["reports"]["numeric"]
+                .as_object_mut()
+                .ok_or_else(ReviewError::invalid)?;
+            for metric in metrics.values_mut() {
+                let groups = metric["groups"]
+                    .as_array_mut()
+                    .ok_or_else(ReviewError::invalid)?;
+                for group in groups {
+                    group
+                        .as_object_mut()
+                        .ok_or_else(ReviewError::invalid)?
+                        .remove("cumulative");
+                }
+            }
+        }
+    }
+    let mut result = response(StatusCode::OK, value);
+    result
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, cache.parse().unwrap());
+    if path == "manifest.json" {
+        result
+            .headers_mut()
+            .insert("x-collection-sha256", publication.parse().unwrap());
+    }
+    Ok(result)
 }
 
 pub(super) fn dashboard_file(relative: &str) -> Option<&'static str> {
@@ -241,6 +297,42 @@ pub(super) async fn serve_file(root: &Path, request: Request) -> ReviewResult<Re
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     };
+    // Never mark an old query string pointing at a newer build immutable.
+    // Hash only the small, versioned static assets, never arbitrary downloads.
+    if relative.starts_with("assets/") && metadata.len() <= 2 * 1024 * 1024 {
+        use sha2::{Digest, Sha256};
+        let version = request
+            .uri()
+            .query()
+            .and_then(|q| q.strip_prefix("v="))
+            .or_else(|| {
+                relative
+                    .strip_prefix("assets/native/dashboard_")?
+                    .strip_suffix(".wasm")
+            });
+        if let Some(version) = version.filter(|s| s.len() == 12) {
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            let mut file = file;
+            file.read_to_end(&mut bytes).await.map_err(|_| missing())?;
+            let digest = crate::dumps::hex_digest(Sha256::digest(&bytes));
+            let cache = if version == &digest[..12] {
+                IMMUTABLE
+            } else {
+                "no-store"
+            };
+            return Response::builder()
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::CONTENT_LENGTH, bytes.len())
+                .header(header::CACHE_CONTROL, cache)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(if *request.method() == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(bytes)
+                })
+                .map_err(|_| ReviewError::unavailable());
+        }
+    }
     let body = if *request.method() == Method::HEAD {
         Body::empty()
     } else {
@@ -257,6 +349,7 @@ pub(super) async fn serve_file(root: &Path, request: Request) -> ReviewResult<Re
     Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, metadata.len())
+        .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(body)
         .map_err(|_| ReviewError::unavailable())

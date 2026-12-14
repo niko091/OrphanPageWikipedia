@@ -46,10 +46,11 @@ export async function readConnections(entry: ManifestEntry,pageID: string,signal
   validateDataset(dataset);return dataset;
 }
 
-export async function readSummary(entry: ManifestEntry,signal?: AbortSignal): Promise<DashboardSummaryData> {
+export async function readSummary(entry: ManifestEntry,signal?: AbortSignal,publication='',full=true): Promise<DashboardSummaryData> {
   const filename=entry.summary_file;
   if(!filename||!/^[a-zA-Z0-9_.-]+\.json$/.test(filename))throw new Error('Nome riepilogo non valido');
-  const response=await fetch('/data/'+filename,{cache:'no-store',signal});
+  const version=/^[a-f0-9]{64}$/.test(publication)?`?view=${full?'full':'initial'}-v1&publication=${publication}`:'';
+  const response=await fetch('/data/'+filename+version,{cache:version?'default':'no-store',signal});
   if(!response.ok)throw new Error('Riepilogo non disponibile');
   const summary=await response.json() as DashboardSummaryData;
   if(summary?.format!=='dashboard_summary_v1'||!['creation_quality_creators_v3','mixed_per_language'].includes(summary.measures_rule)||summary.metadata?.language!==entry.language||
@@ -66,7 +67,8 @@ export async function readSummary(entry: ManifestEntry,signal?: AbortSignal): Pr
   for(const key of ['age_days','length_bytes','creator_prior_edits_main','creator_prior_edits_other','creator_prior_articles',
     'creator_tenure_days','creator_articles_created_total','creator_orphans_current','creator_continuity_months_before_creation']) {
     const report=summary.reports.numeric[key];
-    if(!report||!Array.isArray(report.groups)||report.groups.length!==2)throw new Error('Riepilogo non valido');
+    if(!report||!Array.isArray(report.groups)||report.groups.length!==2||
+      (full&&report.available&&report.groups.some(group=>group.known&&!Array.isArray(group.cumulative))))throw new Error('Riepilogo non valido');
   }
   const months=summary.reports.numeric.creator_continuity_months_before_creation.month_histogram;
   if(months&&(months.rule!=='months_0_12_overflow_v1'||months.through!==12||!Array.isArray(months.groups)||months.groups.length!==2||

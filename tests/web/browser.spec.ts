@@ -116,9 +116,11 @@ async function inspectPagination(page: Page,testInfo: TestInfo,prefix: string) {
 }
 
 test('four pages load real assets, charts and prepared records', async ({page, site, traffic},testInfo) => {
-  const wasm = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('.wasm') && response.ok());
+  const requested:string[]=[];
+  page.on('request',request=>requested.push(new URL(request.url()).pathname));
   await open(page, site, '/articles/vec');
-  expect((await wasm).headers()['content-type']).toContain('application/wasm');
+  expect(requested.filter(path=>path==='/data/manifest.json')).toHaveLength(1);
+  expect(requested.some(path=>path.endsWith('.wasm'))).toBe(false);
   await expect(page.locator('#length svg')).toBeVisible();
   await page.locator('#article-pages').getByRole('button',{name:'Pagina 2',exact:true}).click();
   await expect(page.locator('#article-rows tr')).toHaveCount(7);
@@ -1090,6 +1092,7 @@ test('database alone serves paginated articles, creators and cards on desktop an
     await page.locator('nav.list-pagination').scrollIntoViewIfNeeded();
     await page.screenshot({path:testInfo.outputPath('database-mobile-dark.png')});
     expect(resources.some(url=>url.endsWith('/data/fixture.json')||url.includes('-articles.json')||url.includes('-cards-v2.json')||url.includes('-creators.json'))).toBe(false);
+    expect(resources.filter(url=>/-cards\/\d+\.json/.test(url))).toEqual([]);
     expect(queries.some(value=>record(value)&&value.kind==='articles'&&value.offset===25)).toBe(true);
     expect(queries.some(value=>record(value)&&value.kind==='cards'&&value.offset===16)).toBe(true);
     expect(traffic.editorial).toEqual([]);
@@ -1130,4 +1133,23 @@ test('Connect shows attested local mentions first and reveals other candidates o
   await expect(cards).toHaveCount(1);
   await expect(cards.first()).toContainText(title(41));
   expect(traffic.editorial).toEqual([]);
+});
+
+test('only an explicit profile with observed topics loads the Wasm calculator',async({page,site})=>{
+  const wasm:string[]=[];
+  page.on('response',response=>{
+    if(response.url().endsWith('.wasm'))wasm.push(response.headers()['content-type']);
+  });
+  await page.route('https://meta.wikimedia.org/w/api.php?*',route=>route.fulfill({
+    json:{query:{globaluserinfo:{id:42,name:'Example',merged:[{wiki:'vecwiki',id:7,url:'https://vec.wikipedia.org'}]}}}
+  }));
+  await page.route('https://vec.wikipedia.org/w/api.php?*',route=>route.fulfill({
+    json:{query:{usercontribs:[{userid:7,pageid:2,ns:0,timestamp:'2026-09-11T00:00:00Z'}]}}
+  }));
+  await open(page,site,'/deorphanize/vec');
+  expect(wasm).toEqual([]);
+  await page.locator('#profile-username').fill('Example');
+  await page.locator('#profile-apply').click();
+  await expect(page.locator('#candidate-sort')).toHaveValue('personalized');
+  expect(wasm).toEqual(['application/wasm']);
 });

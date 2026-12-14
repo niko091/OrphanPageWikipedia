@@ -188,7 +188,7 @@ pub struct Census {
 impl Census {
     /// Bounded publication-receipt checks, without scanning scientific rows.
     /// This does not replace full content verification during publication/reuse.
-    pub fn verify_metadata(&self) -> DumpResult<()> {
+    pub(crate) fn publication_hash(&self) -> DumpResult<String> {
         let checksum: String = self.db.query_row(
             "SELECT data FROM publication WHERE key='integrity_sha256'",
             [],
@@ -201,6 +201,11 @@ impl Census {
         {
             return Err("Impronta della raccolta pubblicata non valida".into());
         }
+        Ok(checksum)
+    }
+
+    pub fn verify_metadata(&self) -> DumpResult<()> {
+        self.publication_hash()?;
         if !self.identity()?.is_object() {
             return Err("Identità della raccolta pubblicata non valida".into());
         }
@@ -231,7 +236,26 @@ impl Census {
         Ok(())
     }
     pub fn open(path: &Path) -> DumpResult<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::from_connection(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    }
+
+    // Only the HTTP service reads immutable, atomically replaced publications.
+    // Avoid SQLite locking and journal probes on Toolforge's network filesystem.
+    // Reopen for each request so the next one sees any newly published inode.
+    pub(crate) fn open_published(path: &Path) -> DumpResult<Self> {
+        let mut uri = reqwest::Url::from_file_path(std::path::absolute(path)?)
+            .map_err(|_| "Percorso della raccolta non valido")?;
+        uri.set_query(Some("immutable=1"));
+        Self::from_connection(Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?)
+    }
+
+    fn from_connection(db: Connection) -> DumpResult<Self> {
         db.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE")?;
         let rule: String =
             db.query_row("SELECT data FROM publication WHERE key='rule'", [], |r| {

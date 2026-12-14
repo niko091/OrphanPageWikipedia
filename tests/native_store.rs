@@ -898,15 +898,54 @@ fn http_dashboard_queries_and_reviews_work_with_only_the_database() {
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &client
-            .get(format!("{url}/data/manifest.json"))
+    let response = client
+        .get(format!("{url}/data/manifest.json"))
+        .send()
+        .unwrap();
+    let version = response.headers()["x-collection-sha256"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let manifest: Value = serde_json::from_slice(&response.bytes().unwrap()).unwrap();
+    let summary_url = format!(
+        "{url}/data/{}",
+        manifest[0]["summary_file"].as_str().unwrap()
+    );
+    let original = client.get(&summary_url).send().unwrap();
+    assert_eq!(original.headers()["cache-control"], "no-store");
+    let mut expected: Value = serde_json::from_slice(&original.bytes().unwrap()).unwrap();
+    expected.as_object_mut().unwrap().remove("article_preview");
+    for view in ["full-v1", "initial-v1"] {
+        let response = client
+            .get(format!("{summary_url}?view={view}&publication={version}"))
             .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers()["cache-control"]
+            .to_str()
             .unwrap()
-            .bytes()
-            .unwrap(),
-    )
-    .unwrap();
+            .contains("immutable"));
+        if view == "initial-v1" {
+            for metric in expected["reports"]["numeric"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                for group in metric["groups"].as_array_mut().unwrap() {
+                    group.as_object_mut().unwrap().remove("cumulative");
+                }
+            }
+        }
+        let result: Value = serde_json::from_slice(&response.bytes().unwrap()).unwrap();
+        assert_eq!(result, expected);
+    }
+    let stale = client
+        .get(format!("{summary_url}?view=initial-v1&publication=old"))
+        .send()
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    assert_eq!(stale.headers()["cache-control"], "no-store");
     assert_eq!(manifest[0]["storage"], store::RULE);
     let response = client
         .post(format!("{url}/api/pages"))
@@ -916,6 +955,22 @@ fn http_dashboard_queries_and_reviews_work_with_only_the_database() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let result: Value = serde_json::from_slice(&response.bytes().unwrap()).unwrap();
+    assert_eq!(result["visible_cards"].as_object().unwrap().len(), 16);
+    for page in result["pages"].as_array().unwrap() {
+        let id = page["page_id"].to_string();
+        let card = &result["visible_cards"][&id];
+        let original = client
+            .get(format!(
+                "{url}/data/{}/{id}.json",
+                entry["cards_dir"].as_str().unwrap()
+            ))
+            .send()
+            .unwrap();
+        let original: Value = serde_json::from_slice(&original.bytes().unwrap()).unwrap();
+        assert_eq!(card["candidate_record"], original["candidate_record"]);
+        assert_eq!(card["card_identity"], original["card_identity"]);
+        assert_eq!(card["page"], *page);
+    }
     assert_eq!(result["pages"].as_array().unwrap().len(), 16);
     let response = client
         .get(format!(

@@ -118,6 +118,10 @@ function distribution(id: string, field: MetricField, unit: string, axisLabel: s
     box.append(element('p',t('Dati non disponibili.')));
     return report;
   }
+  if(!histogram&&groups.some(group=>group.known&&!group.cumulative)) {
+    box.append(element('p',t('Caricamento…')));
+    return report;
+  }
   const width=Math.max(260,box.clientWidth||900),left=plotLeft,right=plotRight;
   const months=histogram&&field==='creator_continuity_months_before_creation'?report.month_histogram:undefined;
   if(histogram&&field==='creator_continuity_months_before_creation'&&!months) {
@@ -131,10 +135,10 @@ function distribution(id: string, field: MetricField, unit: string, axisLabel: s
     t(mode==='count'?'Numero di pagine':'% di voci del gruppo'));
   if(histogram) {
     const binWidth=plotWidth/binCount, barWidth=binWidth*0.42;
+    const boundary=new Intl.NumberFormat(locale(),{maximumSignificantDigits:6}).format;
     bins.forEach((frequencies,group)=>frequencies.forEach((count,bin)=>{
       if(percent && totals[group]===0)return;
       const lo=report.bin_edges[bin],hi=report.bin_edges[bin+1];
-      const boundary=(value: number)=>new Intl.NumberFormat(locale(),{maximumSignificantDigits:6}).format(value);
       const value=percent?(months?.groups??groups)[group].percentages[bin]:count;
       if(value===null)return;
       const range=months?(bin>months.through?`>${months.through}`:String(bin)):groupedTails&&bin===0?`<${boundary(hi)}`:groupedTails&&bin===binCount-1?`>${boundary(lo)}`:
@@ -145,7 +149,7 @@ function distribution(id: string, field: MetricField, unit: string, axisLabel: s
       svg.append(bar);
     }));
   } else groups.forEach((group,index)=>{
-    if(!group.known)return;
+    if(!group.known||!group.cumulative)return;
     let path=`M${left} ${bottom}`;
     for(const [x,y] of group.cumulative)path+=` H${left+x*plotWidth} V${bottom-y*plotHeight}`;
     svg.append(svgNode('path',{d:path,stroke:index===0?'var(--orange)':'var(--teal)',fill:'none','stroke-width':3}));

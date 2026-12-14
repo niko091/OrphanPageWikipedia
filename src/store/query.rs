@@ -146,12 +146,25 @@ impl Census {
         } else {
             vec![request.missing_topics.clone(), request.empty_topics.clone()]
         };
+        // Most lists need no candidate counts until after pagination. Avoid a
+        // target lookup per census row, especially for aggregate article counts.
+        let (target_join, candidate_count) = if request.order.starts_with("candidates")
+            || request.order == "personalized"
+            || (request.kind == "cards" && !request.show_without_connections)
+        {
+            (
+                " LEFT JOIN targets t ON t.language=p.language AND t.id=p.id",
+                "t.count",
+            )
+        } else {
+            ("", "NULL")
+        };
         // A CTE binds translated labels once, shared by filter and ordering.
-        let prefix=format!("WITH listed AS (SELECT p.*,t.count AS candidate_count,{label} AS display_label,
+        let prefix=format!("WITH listed AS (SELECT p.*,{candidate_count} AS candidate_count,{label} AS display_label,
             EXISTS(SELECT 1 FROM shortlists s WHERE s.language=p.language AND s.target=p.id) AND NOT EXISTS(SELECT 1 FROM shortlists s WHERE s.language=p.language AND s.target=p.id AND NOT EXISTS(SELECT 1 FROM closed c WHERE c.language=s.language AND c.target=s.target AND c.source=s.source)) AS reviewed,
             coalesce((SELECT sum(w.weight) FROM topics x JOIN weights w ON w.label=x.label WHERE x.language=p.language AND x.page_id=p.id),0) AS topic_score,
             coalesce((SELECT weight FROM affinities a WHERE a.language=p.language),0) AS language_score
-            FROM pages p LEFT JOIN targets t ON t.language=p.language AND t.id=p.id{} )",if conditions.is_empty(){String::new()}else{format!(" WHERE {}",conditions.join(" AND "))});
+            FROM pages p{target_join}{} )",if conditions.is_empty(){String::new()}else{format!(" WHERE {}",conditions.join(" AND "))});
         let mut bindings = labels
             .into_iter()
             .map(rusqlite::types::Value::from)
@@ -218,22 +231,34 @@ impl Census {
                 }
             );
         }
-        if request.kind == "cards" {
+        if request.kind == "cards" && !closed.is_empty() {
             order = format!("reviewed,{order}");
         }
         let page_size = request.page_size();
         bindings.push(page_size.into());
         bindings.push(request.offset.into());
-        let mut query=self.db.prepare(&format!("{prefix} SELECT language,id,data,title,orphan FROM listed{filter} ORDER BY {order}title_fold,title,id,language LIMIT ? OFFSET ?"))?;
+        let mut query=self.db.prepare(&format!("{prefix} SELECT language,id FROM listed{filter} ORDER BY {order}title_fold,title,id,language LIMIT ? OFFSET ?"))?;
         let mut rows = query.query(rusqlite::params_from_iter(bindings))?;
         let mut pages = Vec::with_capacity(page_size as usize);
         let mut records = serde_json::Map::new();
         let mut transports = serde_json::Map::new();
+        let mut cards = serde_json::Map::new();
         while let Some(row) = rows.next()? {
             let language: String = row.get(0)?;
             let id: i64 = row.get(1)?;
-            let mut page = decode_page(row.get(2)?, id, row.get(3)?, row.get(4)?)?;
+            let mut page = self.page(&language, id)?;
             page["language"] = json!(language);
+            if request.kind == "cards" && !transports.contains_key(&language) {
+                let (metadata, count) = self.meta(&language)?;
+                let entry =
+                    self.json("SELECT entry FROM datasets WHERE language=?", [&language])?;
+                transports.insert(language.clone(),json!({"directory":entry["cards_dir"],"identity":dumps::canonical_json_sha256(&json!([RULE,metadata]))?,"metadata":metadata,"census_page_count":count}));
+            }
+            let key = if aggregate {
+                format!("{language}:{id}")
+            } else {
+                id.to_string()
+            };
             let record = if request.kind == "cards" {
                 let mut record = self.record(&language, id, true)?;
                 let ids = record["candidates"]
@@ -242,6 +267,12 @@ impl Census {
                     .iter()
                     .map(|c| c["page_id"].clone())
                     .collect::<Vec<_>>();
+                // Return only the visible shortlists, already read to derive the
+                // exact ID list. The client checks each against its card identity.
+                let transport = &transports[&language];
+                cards.insert(key.clone(), json!({"format":"orphan_card_v1",
+                    "card_identity":transport["identity"],"census_page_count":transport["census_page_count"],
+                    "page":page,"candidate_record":record}));
                 record
                     .as_object_mut()
                     .ok_or("Record non valido")?
@@ -253,24 +284,11 @@ impl Census {
             } else {
                 Value::Null
             };
-            records.insert(
-                if aggregate {
-                    format!("{language}:{id}")
-                } else {
-                    id.to_string()
-                },
-                record,
-            );
-            if request.kind == "cards" && !transports.contains_key(&language) {
-                let (metadata, count) = self.meta(&language)?;
-                let entry =
-                    self.json("SELECT entry FROM datasets WHERE language=?", [&language])?;
-                transports.insert(language,json!({"directory":entry["cards_dir"],"identity":dumps::canonical_json_sha256(&json!([RULE,metadata]))?,"metadata":metadata,"census_page_count":count}));
-            }
+            records.insert(key, record);
             pages.push(page);
         }
         Ok(
-            json!({"format":"page_results_v1","dataset":request.dataset,"metadata":summary["metadata"],"census_page_count":summary["census_page_count"],"offset":request.offset,"total":total,"pages":pages,"link_candidates":records,"card_transports":transports}),
+            json!({"format":"page_results_v1","dataset":request.dataset,"metadata":summary["metadata"],"census_page_count":summary["census_page_count"],"offset":request.offset,"total":total,"pages":pages,"link_candidates":records,"card_transports":transports,"visible_cards":cards}),
         )
     }
     fn creators(&self, request: &PageQuery, summary: &Value) -> DumpResult<Value> {
@@ -294,21 +312,26 @@ impl Census {
         } else {
             "DESC"
         };
+        let mut values = vec![request.dataset.clone()];
+        let filter = if request.search.is_empty() {
+            ""
+        } else {
+            values.push(request.search.to_lowercase());
+            " AND instr(key_fold,?)>0"
+        };
         let total: u64 = self.db.query_row(
-            "SELECT count(*) FROM creators WHERE dataset=? AND instr(key_fold,?)>0",
-            params![request.dataset, request.search.to_lowercase()],
+            &format!("SELECT count(*) FROM creators WHERE dataset=?{filter}"),
+            rusqlite::params_from_iter(&values),
             |r| r.get(0),
         )?;
-        let mut query=self.db.prepare(&format!("SELECT data FROM creators WHERE dataset=? AND instr(key_fold,?)>0 ORDER BY {field} IS NULL,{field} {direction},key LIMIT {PAGE_SIZE} OFFSET ?"))?;
+        let mut query=self.db.prepare(&format!("SELECT data FROM creators WHERE dataset=?{filter} ORDER BY {field} {direction} NULLS LAST,key LIMIT {PAGE_SIZE} OFFSET ?"))?;
+        let mut bindings: Vec<rusqlite::types::Value> =
+            values.into_iter().map(Into::into).collect();
+        bindings.push(request.offset.into());
         let rows = query
-            .query_map(
-                params![
-                    request.dataset,
-                    request.search.to_lowercase(),
-                    request.offset
-                ],
-                |r| r.get::<_, String>(0),
-            )?
+            .query_map(rusqlite::params_from_iter(bindings), |r| {
+                r.get::<_, String>(0)
+            })?
             .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
             .collect::<DumpResult<Vec<_>>>()?;
         Ok(
