@@ -962,20 +962,17 @@ test.describe('interface preferences',()=>{
   test('applies saved preferences before the dashboard app loads',async({page,site},testInfo)=>{
     await page.emulateMedia({colorScheme:'light'});
     await page.setViewportSize({width:1280,height:844});
-    let pauseApp=false;
-    let releaseApp: (()=>void) | undefined;
-    await page.route(/\/assets\/app\.js\?v=/,async route=>{
-      if(pauseApp)await new Promise<void>(resolve=>{releaseApp=resolve;});
-      await route.continue();
-    });
-    const resumeApp=()=>{
-      pauseApp=false;releaseApp?.();releaseApp=undefined;
-    };
+    // Firefox waits for pending document loads when taking a screenshot.
+    // Delay the real module import without holding an HTTP request open.
+    await page.route(/\/assets\/app\.js\?v=[a-f0-9]+$/,route=>route.fulfill({
+      contentType:'text/javascript',
+      body:`document.documentElement.dataset.appPaused = 'true';
+        window.addEventListener('resume-app', () => import(import.meta.url + '&resume'), {once:true});`,
+    }));
     const checkBeforeApp=async(navigate: ()=>Promise<unknown>,language: 'en' | 'it',theme: 'light' | 'dark',screenshot?: string)=>{
-      pauseApp=true;
       try {
         await navigate();
-        await expect.poll(()=>Boolean(releaseApp)).toBe(true);
+        await expect(page.locator('html')).toHaveAttribute('data-app-paused','true');
         await expect(page.locator('html')).toHaveAttribute('lang',language);
         await expect(page.locator('html')).toHaveCSS('background-color',theme==='dark'?'rgb(16, 20, 24)':'rgb(248, 249, 250)');
         await expect(page.locator('#creators-link')).toHaveText(language==='en'?'Who creates the Orphan pages':'Chi crea le pagine orfane');
@@ -984,7 +981,7 @@ test.describe('interface preferences',()=>{
         await expect(page.locator('#theme-'+theme+'-icon')).toBeVisible();
         await expect(page.locator('body')).toHaveAttribute('data-loading','true');
         if(screenshot)await page.screenshot({path:testInfo.outputPath(screenshot)});
-      } finally {resumeApp();}
+      } finally {await page.evaluate(()=>window.dispatchEvent(new Event('resume-app')));}
       await expect(page.locator('body')).toHaveAttribute('data-loading','false');
     };
     const follow=(id: string,route: string)=>()=>Promise.all([
