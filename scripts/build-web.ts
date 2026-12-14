@@ -66,13 +66,10 @@ if (!Array.isArray(labels) || labels.length !== 64 || labels.some(label=>typeof 
 await writeFile(appPath, `'use strict';\nconst topicLabels=${JSON.stringify(labels)};\nconst nativeModuleUrl='./native/dashboard.js?v=${digest(bindings)}';\n${compiled}`);
 await copyFile(new URL('web/src/style.css', root), new URL('style.css', assets));
 
-// Let the HTML parser discover dependencies and the live manifest together.
+// Let the HTML parser discover the entire static module graph together.
 modules.delete('app.js');
-const hints = [
-  '<link rel="preload" href="/data/manifest.json" as="fetch" crossorigin>',
-  ...Array.from(modules, ([name,source]) =>
-    `<link rel="modulepreload" href="/assets/${name}?v=${digest(source)}">`),
-].join('\n');
+const hints = Array.from(modules, ([name,source]) =>
+  `<link rel="modulepreload" href="/assets/${name}?v=${digest(source)}">`).join('\n');
 for (const page of pages) {
   const path = new URL(`web/${page}`,root);
   const html = await readFile(path,'utf8');

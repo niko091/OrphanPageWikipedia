@@ -1,4 +1,9 @@
 (() => {
+  // Start one request while parsing. WebKit can fetch a no-store preload twice.
+  // About uses this same script but does not consume any collection data.
+  if(document.currentScript?.hasAttribute('data-dashboard')) {
+    window.dashboardManifest=fetch('/data/manifest.json',{cache:'no-store'}).catch(()=>null);
+  }
   const root=document.documentElement;
   let savedTheme: string | null=null, savedLanguage: string | null=null;
   try {

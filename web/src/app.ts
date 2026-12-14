@@ -12,6 +12,9 @@ import {validateDataset, readConnections, readSummary, validateManifest, canonic
 import {isRecord,validEditorialRanking} from './validation.js';
 import {calculateReport, setCalculator} from './reports.js';
 
+declare global {
+  interface Window { dashboardManifest?: Promise<Response | null>; }
+}
 declare const nativeModuleUrl: string;
 declare const topicLabels: readonly string[];
 let publication='';
@@ -992,8 +995,9 @@ export const dashboardReady=(async()=>{
     const separator=label.indexOf('.'),parent=label.slice(0,separator),child=label.slice(separator+1);
     (topicTaxonomy[parent]??=[]).push(child);topicDisplayNames.set(label,parent+' · '+child);
   }
-  const response=await fetch('/data/manifest.json');
-  if(!response.ok)throw new Error('Nessuna raccolta presente');
+  const response=await (window.dashboardManifest??fetch('/data/manifest.json',{cache:'no-store'}));
+  delete window.dashboardManifest;
+  if(!response?.ok)throw new Error('Nessuna raccolta presente');
   publication=response.headers.get('x-collection-sha256')??'';
   const entries=validateManifest(await response.json()).filter(entry=>!entry.demo).sort((a,b)=>b.date.localeCompare(a.date)||
     (b.published_at??'').localeCompare(a.published_at??'')||b.file.localeCompare(a.file));if(!entries.length)throw new Error('Nessuna raccolta reale presente');
