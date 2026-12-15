@@ -455,6 +455,14 @@ const LEGACY_VOTE_SCHEMA: &str = "CREATE TABLE orphan_votes (
     PRIMARY KEY (user_id, language, target_id))";
 const LEGACY_VOTE: &str = "INSERT INTO orphan_votes VALUES
     (123,'vec',2,3,'2026-10-01T10:00:00Z','vec.json','length-desc',1,2)";
+const UNSCOPED_BINARY_SCHEMA: &str = "CREATE TABLE orphan_binary_votes (
+    user_id BIGINT NOT NULL, language VARCHAR(20) NOT NULL, target_id BIGINT NOT NULL,
+    positive BOOLEAN NOT NULL CHECK (positive IN (0, 1)), voted_at VARCHAR(32) NOT NULL,
+    dataset VARCHAR(255) NOT NULL, sort_order VARCHAR(32) NOT NULL,
+    list_page BIGINT NOT NULL, page_position BIGINT NOT NULL,
+    PRIMARY KEY (user_id, language, target_id))";
+const UNSCOPED_BINARY_VOTE: &str = "INSERT INTO orphan_binary_votes VALUES
+    (123,'vec',2,1,'2026-10-01T10:00:00Z','vec.json','date-desc',1,2)";
 
 fn check_orphan_vote(legacy: bool) {
     let mut f = Fixture::new();
@@ -513,6 +521,9 @@ fn check_orphan_vote(legacy: bool) {
         let db = rusqlite::Connection::open(f.root.join("reviews.sqlite")).unwrap();
         db.execute_batch(LEGACY_VOTE_SCHEMA).unwrap();
         db.execute_batch(LEGACY_VOTE).unwrap();
+        db.execute_batch(UNSCOPED_BINARY_SCHEMA).unwrap();
+        db.execute_batch(UNSCOPED_BINARY_VOTE).unwrap();
+        assert_eq!(cards(&alice, "date-desc", 0)["positive"], true);
         "orphan_binary_votes"
     } else {
         "orphan_votes"
@@ -547,7 +558,7 @@ fn check_orphan_vote(legacy: bool) {
     assert!(cards(&bob, "candidates-desc", 16)["positive"].is_null());
     let renamed = sign_in(123, "Renamed editor");
     let next = cards(&renamed, "length-desc", 32);
-    assert_eq!(next["positive"], false);
+    assert!(next["positive"].is_null());
     assert_eq!(
         post(
             &renamed,
@@ -561,9 +572,9 @@ fn check_orphan_vote(legacy: bool) {
     let votes: u64 = db
         .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap();
-    assert_eq!(votes, 1);
+    assert_eq!(votes, if legacy { 3 } else { 2 });
     let vote: (u64, String, u64, bool, String, String, String, u64, u64) = db.query_row(
-        &format!("SELECT user_id,language,target_id,positive,voted_at,dataset,sort_order,list_page,page_position FROM {table}"),
+        &format!("SELECT user_id,language,target_id,positive,voted_at,dataset,sort_order,list_page,page_position FROM {table} WHERE sort_order='length-desc'"),
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
     ).unwrap();
     assert_eq!(
@@ -600,6 +611,7 @@ fn check_orphan_vote(legacy: bool) {
         (StatusCode::OK, json!({"positive":null}))
     );
     assert!(cards(&renamed, "length-desc", 32)["positive"].is_null());
+    assert_eq!(cards(&renamed, "candidates-desc", 0)["positive"], false);
     assert_eq!(cards(&bob, "candidates-desc", 16)["positive"], false);
     if legacy {
         assert_eq!(
@@ -979,7 +991,10 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
         .query_drop("DROP TABLE IF EXISTS orphan_votes")
         .unwrap();
     let mut votes = f.app.database.connect_votes().unwrap();
-    assert!(votes.votes(123, "vec", &[1]).unwrap().is_empty());
+    assert!(votes
+        .votes(123, "vec", "candidates-desc", &[1])
+        .unwrap()
+        .is_empty());
     let context = votes::VoteContext {
         dataset: "vec.json".into(),
         language: "vec".into(),
@@ -990,7 +1005,7 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
     };
     votes.save_vote(123, &context, false).unwrap();
     assert_eq!(
-        votes.votes(123, "vec", &[1]).unwrap(),
+        votes.votes(123, "vec", "candidates-desc", &[1]).unwrap(),
         BTreeMap::from([(1, false)])
     );
     assert!(connection
@@ -998,14 +1013,23 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
         .is_err());
     votes.save_vote(123, &context, true).unwrap();
     assert_eq!(
-        votes.votes(123, "vec", &[1]).unwrap(),
+        votes.votes(123, "vec", "candidates-desc", &[1]).unwrap(),
         BTreeMap::from([(1, true)])
     );
-    assert!(votes.votes(456, "vec", &[1]).unwrap().is_empty());
+    assert!(votes
+        .votes(456, "vec", "candidates-desc", &[1])
+        .unwrap()
+        .is_empty());
     votes.delete_vote(123, &context).unwrap();
-    assert!(votes.votes(123, "vec", &[1]).unwrap().is_empty());
+    assert!(votes
+        .votes(123, "vec", "candidates-desc", &[1])
+        .unwrap()
+        .is_empty());
     let mut reopened = f.app.database.connect_votes().unwrap();
-    assert!(reopened.votes(123, "vec", &[1]).unwrap().is_empty());
+    assert!(reopened
+        .votes(123, "vec", "candidates-desc", &[1])
+        .unwrap()
+        .is_empty());
     connection.query_drop("DROP TABLE orphan_votes").unwrap();
 
     connection
@@ -1013,20 +1037,36 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
         .unwrap();
     connection.query_drop(LEGACY_VOTE_SCHEMA).unwrap();
     connection.query_drop(LEGACY_VOTE).unwrap();
+    connection.query_drop(UNSCOPED_BINARY_SCHEMA).unwrap();
+    connection.query_drop(UNSCOPED_BINARY_VOTE).unwrap();
     let legacy_context = votes::VoteContext {
         target_id: 2,
         ..context
     };
     let mut votes = f.app.database.connect_votes().unwrap();
-    assert!(votes.votes(123, "vec", &[2]).unwrap().is_empty());
+    assert_eq!(
+        votes.votes(123, "vec", "date-desc", &[2]).unwrap(),
+        BTreeMap::from([(2, true)])
+    );
+    assert!(votes
+        .votes(123, "vec", "candidates-desc", &[2])
+        .unwrap()
+        .is_empty());
     votes.save_vote(123, &legacy_context, false).unwrap();
     let mut reopened = f.app.database.connect_votes().unwrap();
     assert_eq!(
-        reopened.votes(123, "vec", &[2]).unwrap(),
+        reopened.votes(123, "vec", "candidates-desc", &[2]).unwrap(),
         BTreeMap::from([(2, false)])
     );
     reopened.delete_vote(123, &legacy_context).unwrap();
-    assert!(reopened.votes(123, "vec", &[2]).unwrap().is_empty());
+    assert!(reopened
+        .votes(123, "vec", "candidates-desc", &[2])
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        reopened.votes(123, "vec", "date-desc", &[2]).unwrap(),
+        BTreeMap::from([(2, true)])
+    );
     assert_eq!(
         connection
             .query_first::<u8, _>("SELECT stars FROM orphan_votes")

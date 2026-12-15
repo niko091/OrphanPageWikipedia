@@ -373,7 +373,7 @@ test('orphan votes preview before login, survive a successful login and toggle o
   let signedIn=false,loginSucceeds=false,holdSave=false;
   let releaseSave=()=>{};
   const savingGate=new Promise<void>(resolve=>{releaseSave=resolve;});
-  const votes=new Map<number,boolean>(),submitted: Record<string,unknown>[]=[];
+  const votes=new Map<string,boolean>(),submitted: Record<string,unknown>[]=[];
   let voteStorageAvailable=true;
   await page.route('**/api/auth/session',route=>route.fulfill({json:{enabled:true,username:signedIn?'Test editor':null}}));
   await page.route('**/api/auth/login?*',route=>{
@@ -399,7 +399,7 @@ test('orphan votes preview before login, survive a successful login and toggle o
       assert(record(item)&&typeof item.page_id==='number');
       const context=JSON.stringify({target_id:item.page_id,dataset:query.dataset,sort_order:query.order,
         list_page:Number(query.offset)/16+1,page_position:index+1});
-      return [item.page_id,{positive:signedIn?votes.get(item.page_id)??null:null,receipt:{context,signature:Array(32).fill(123)}}];
+      return [item.page_id,{positive:signedIn?votes.get(`${query.order}:${item.page_id}`)??null:null,receipt:{context,signature:Array(32).fill(123)}}];
     })):null;
     await route.fulfill({response,json:result});
   });
@@ -408,12 +408,13 @@ test('orphan votes preview before login, survive a successful login and toggle o
     const body: unknown=route.request().postDataJSON();
     assert(record(body)&&record(body.receipt)&&typeof body.receipt.context==='string'&&(typeof body.positive==='boolean'||body.positive===null));
     const context: unknown=JSON.parse(body.receipt.context);
-    assert(record(context)&&typeof context.target_id==='number');
+    assert(record(context)&&typeof context.target_id==='number'&&typeof context.sort_order==='string');
+    const voteKey=`${context.sort_order}:${context.target_id}`;
     submitted.push({positive:body.positive,...context});
-    if(body.positive===null)votes.delete(context.target_id);
+    if(body.positive===null)votes.delete(voteKey);
     else {
       if(holdSave)await savingGate;
-      votes.set(context.target_id,body.positive);
+      votes.set(voteKey,body.positive);
     }
     return route.fulfill({json:{positive:body.positive}});
   });
@@ -502,6 +503,25 @@ test('orphan votes preview before login, survive a successful login and toggle o
   } finally {releaseSave();}
   await expect(card.locator('.candidate-rating-status')).toHaveText('Voto rimosso.');
   expect(submitted.map(vote=>vote.positive)).toEqual([false,true,null,false,null]);
+  const targetTitle=await card.locator('.candidate-title').innerText();
+  await page.locator('#candidate-search').fill(targetTitle);
+  await expect(page.locator('#candidate-cards .candidate-card')).toHaveCount(1);
+  await positive.click();
+  await expect(card.locator('.candidate-rating-status')).toHaveText('Voto salvato.');
+  const sort=page.locator('#candidate-sort');
+  await sort.selectOption('candidates-desc');
+  await expect(positive).toHaveAttribute('aria-pressed','false');
+  await negative.click();
+  await expect(card.locator('.candidate-rating-status')).toHaveText('Voto salvato.');
+  await sort.selectOption('length-desc');
+  await expect(positive).toHaveAttribute('aria-pressed','true');
+  await expect(negative).toHaveAttribute('aria-pressed','false');
+  await positive.click();
+  await expect(card.locator('.candidate-rating-status')).toHaveText('Voto rimosso.');
+  await sort.selectOption('candidates-desc');
+  await expect(negative).toHaveAttribute('aria-pressed','true');
+  await sort.selectOption('length-desc');
+  await expect(negative).toHaveAttribute('aria-pressed','false');
   await page.locator('#ui-language-toggle').click();
   const translatedNegative=card.getByRole('button',{name:'Negative vote',exact:true});
   await expect(translatedNegative).toHaveAttribute('aria-pressed','false');

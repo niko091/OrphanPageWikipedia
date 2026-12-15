@@ -112,7 +112,7 @@ fn receipts(
             session.cookie.as_str(),
             database
                 .connect_votes()?
-                .votes(session.user_id, language, &ids)?,
+                .votes(session.user_id, language, &query.order, &ids)?,
         ),
         // An anonymous view can attest a rank without looking up or writing any votes.
         None => (GUEST_SCOPE, BTreeMap::new()),

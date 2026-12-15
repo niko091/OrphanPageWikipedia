@@ -5,7 +5,7 @@ const VOTE_SCHEMA: &str = "(
     positive BOOLEAN NOT NULL CHECK (positive IN (0, 1)), voted_at VARCHAR(32) NOT NULL,
     dataset VARCHAR(255) NOT NULL, sort_order VARCHAR(32) NOT NULL,
     list_page BIGINT NOT NULL, page_position BIGINT NOT NULL,
-    PRIMARY KEY (user_id, language, target_id))";
+    PRIMARY KEY (user_id, language, sort_order, target_id))";
 const VOTE_COLUMNS: &str = "user_id, language, target_id, positive, voted_at, dataset, sort_order, list_page, page_position";
 
 #[derive(Clone)]
@@ -118,6 +118,7 @@ impl ReviewDatabase {
         } else {
             CURRENT
         };
+        storage.scope_votes_by_sort(table)?;
         Ok(VoteStorage { storage, table })
     }
 
@@ -195,12 +196,13 @@ impl VoteStorage {
         &mut self,
         user_id: u64,
         language: &str,
+        sort_order: &str,
         ids: &[u64],
     ) -> ReviewResult<BTreeMap<u64, bool>> {
         let markers = vec!["?"; ids.len()].join(",");
         let table = self.table;
-        let sql = format!("SELECT target_id, positive FROM {table} WHERE user_id=? AND language=? AND target_id IN ({markers})");
-        let mut values = vec![user_id.into(), language.into()];
+        let sql = format!("SELECT target_id, positive FROM {table} WHERE user_id=? AND language=? AND sort_order=? AND target_id IN ({markers})");
+        let mut values = vec![user_id.into(), language.into(), sort_order.into()];
         values.extend(ids.iter().copied().map(SqlValue::from));
         match &mut self.storage {
             Storage::Sqlite(db) => {
@@ -245,10 +247,10 @@ impl VoteStorage {
         let table = self.table;
         let insert = format!("INSERT INTO {table} ({VOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)");
         let update = match &self.storage {
-            Storage::Sqlite(_) => "ON CONFLICT (user_id, language, target_id) DO UPDATE SET positive=excluded.positive, voted_at=excluded.voted_at,
-                dataset=excluded.dataset, sort_order=excluded.sort_order, list_page=excluded.list_page, page_position=excluded.page_position",
+            Storage::Sqlite(_) => "ON CONFLICT (user_id, language, sort_order, target_id) DO UPDATE SET positive=excluded.positive, voted_at=excluded.voted_at,
+                dataset=excluded.dataset, list_page=excluded.list_page, page_position=excluded.page_position",
             Storage::Mysql(_) => "ON DUPLICATE KEY UPDATE positive=VALUES(positive), voted_at=VALUES(voted_at),
-                dataset=VALUES(dataset), sort_order=VALUES(sort_order), list_page=VALUES(list_page), page_position=VALUES(page_position)",
+                dataset=VALUES(dataset), list_page=VALUES(list_page), page_position=VALUES(page_position)",
         };
         self.storage
             .execute(&format!("{insert} {update}"), &values)?;
@@ -258,10 +260,11 @@ impl VoteStorage {
     pub(super) fn delete_vote(&mut self, user_id: u64, context: &VoteContext) -> ReviewResult<()> {
         let table = self.table;
         self.storage.execute(
-            &format!("DELETE FROM {table} WHERE user_id=? AND language=? AND target_id=?"),
+            &format!("DELETE FROM {table} WHERE user_id=? AND language=? AND sort_order=? AND target_id=?"),
             &[
                 user_id.into(),
                 context.language.as_str().into(),
+                context.sort_order.as_str().into(),
                 context.target_id.into(),
             ],
         )?;
@@ -270,6 +273,58 @@ impl VoteStorage {
 }
 
 impl Storage {
+    fn scope_votes_by_sort(&mut self, table: &str) -> ReviewResult<()> {
+        match self {
+            Self::Sqlite(db) => {
+                let scoped = |db: &rusqlite::Connection| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='sort_order' AND pk>0)",
+                        [table],
+                        |row| row.get::<_, bool>(0),
+                    )
+                };
+                (|| -> rusqlite::Result<()> {
+                    if scoped(db)? {
+                        return Ok(());
+                    }
+                    let transaction =
+                        db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if !scoped(&transaction)? {
+                        // The stored sort order identifies the sole selection for each old vote.
+                        let incoming = format!("{table}_by_sort");
+                        transaction.execute_batch(&format!(
+                            "CREATE TABLE {incoming} {VOTE_SCHEMA};
+                             INSERT INTO {incoming} ({VOTE_COLUMNS}) SELECT {VOTE_COLUMNS} FROM {table};
+                             DROP TABLE {table};
+                             ALTER TABLE {incoming} RENAME TO {table};"
+                        ))?;
+                    }
+                    transaction.commit()
+                })()
+                .map_err(|_| ReviewError::unavailable())
+            }
+            Self::Mysql(db) => {
+                let scoped: Option<u8> = db
+                    .exec_first(
+                        "SELECT 1 FROM information_schema.STATISTICS
+                         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+                           AND INDEX_NAME='PRIMARY' AND COLUMN_NAME='sort_order'",
+                        (table,),
+                    )
+                    .map_err(|_| ReviewError::unavailable())?;
+                if scoped.is_none() {
+                    // Replacing the key in one statement preserves all vote rows.
+                    db.query_drop(format!(
+                        "ALTER TABLE {table} DROP PRIMARY KEY,
+                         ADD PRIMARY KEY (user_id, language, sort_order, target_id)"
+                    ))
+                    .map_err(|_| ReviewError::unavailable())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn sqlite_parameters(values: &[SqlValue]) -> Vec<rusqlite::types::Value> {
         values
             .iter()
