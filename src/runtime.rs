@@ -332,22 +332,29 @@ pub(crate) fn phase_tag(key: &str, value: Value) {
     });
 }
 
-/// Copy these keys onto child commands; the process environment stays untouched.
-pub fn child_environment() -> BTreeMap<&'static str, String> {
+/// Preserve the current span as the parent across a thread or process boundary.
+pub(crate) fn child_trace_settings() -> Option<TraceSettings> {
     let active = SPANS.with(|s| s.borrow().last().cloned());
-    let settings = SETTINGS.with(|s| s.borrow().clone()).unwrap_or_else(|| {
+    let mut settings = SETTINGS.with(|s| s.borrow().clone()).unwrap_or_else(|| {
         active
             .as_ref()
             .map(|s| s.borrow().settings.clone())
             .or_else(TraceSettings::from_environment)
-    });
-    let Some(settings) = settings else {
+    })?;
+    if let Some(span) = active {
+        let span = span.borrow();
+        if span.settings.file == settings.file && span.settings.run_id == settings.run_id {
+            settings.parent_id = span.record["span_id"].as_str().map(str::to_owned);
+        }
+    }
+    Some(settings)
+}
+
+/// Copy these keys onto child commands; the process environment stays untouched.
+pub fn child_environment() -> BTreeMap<&'static str, String> {
+    let Some(settings) = child_trace_settings() else {
         return BTreeMap::new();
     };
-    let active = active.filter(|span| {
-        let span = span.borrow();
-        span.settings.file == settings.file && span.settings.run_id == settings.run_id
-    });
     let mut values = BTreeMap::from([
         (
             "ORPHANWIKI_SPANS_FILE",
@@ -355,10 +362,7 @@ pub fn child_environment() -> BTreeMap<&'static str, String> {
         ),
         ("ORPHANWIKI_RUN_ID", settings.run_id),
     ]);
-    if let Some(parent) = active
-        .and_then(|s| s.borrow().record["span_id"].as_str().map(str::to_owned))
-        .or(settings.parent_id)
-    {
+    if let Some(parent) = settings.parent_id {
         values.insert("ORPHANWIKI_PARENT_SPAN", parent);
     }
     values

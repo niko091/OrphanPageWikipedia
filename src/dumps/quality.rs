@@ -697,21 +697,40 @@ pub fn infer_quality(
                 return Err("Checksum contenuto XML errato".into());
             }
             db.execute("DELETE FROM quality_pages WHERE file=?", [name])?;
-            let mut batch = Vec::new();
-            let mut bytes = 0;
-            let mut extractor = None;
-            scan_content(path, &database, |page, namespaces| {
-                if page.namespace == 0 && !page.redirect {
-                    bytes += page.text.as_ref().map_or(0, String::len);
-                    batch.push((page, namespaces.clone()));
-                    if batch.len() == 512 || bytes >= 8 * 1024 * 1024 {
-                        flush_quality(&db, &mut batch, language, &spec, name, &mut extractor)?;
-                        bytes = 0;
-                    }
+            // Keep decompression and XML parsing busy while the previous batch
+            // is measured and committed. Only the consumer touches SQLite.
+            std::thread::scope(|scope| -> DumpResult<()> {
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let tracing = crate::runtime::child_trace_settings();
+                let database = &database;
+                let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    crate::runtime::with_tracing(tracing, || -> DumpResult<()> {
+                        let mut batch = Vec::new();
+                        let mut bytes = 0;
+                        scan_content(path, database, |page, namespaces| {
+                            if page.namespace == 0 && !page.redirect {
+                                bytes += page.text.as_ref().map_or(0, String::len);
+                                batch.push((page, namespaces.clone()));
+                                if batch.len() == 512 || bytes >= 8 * 1024 * 1024 {
+                                    send.send(std::mem::take(&mut batch))
+                                        .map_err(|_| "Estrazione XML interrotta")?;
+                                    bytes = 0;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if !batch.is_empty() {
+                            send.send(batch).map_err(|_| "Estrazione XML interrotta")?;
+                        }
+                        Ok(())
+                    })
+                })?;
+                let mut extractor = None;
+                for mut batch in receive {
+                    flush_quality(&db, &mut batch, language, &spec, name, &mut extractor)?;
                 }
-                Ok(())
+                reader.join().map_err(|_| "Lettore XML interrotto")?
             })?;
-            flush_quality(&db, &mut batch, language, &spec, name, &mut extractor)?;
             if file_signature(path)? != signature {
                 return Err("Contenuto XML modificato durante elaborazione".into());
             }
