@@ -529,6 +529,208 @@ pub(super) fn write_graph_json(
     Ok(())
 }
 
+/// Keep the two random lookups off network storage when the working set fits.
+/// SQLite enforces the limit on the private database only. A larger census
+/// still uses the full source tables and the same sequential scan.
+#[cfg(feature = "cli")]
+fn cache_link_lookups(db: &rusqlite::Connection, max_pages: u32) -> DumpResult<bool> {
+    db.execute_batch("ATTACH ':memory:' AS lookup; PRAGMA lookup.page_size=4096;")?;
+    db.query_row(
+        &format!("PRAGMA lookup.max_page_count={max_pages}"),
+        [],
+        |_| Ok(()),
+    )?;
+    let result = db.execute_batch(
+        "CREATE TABLE lookup.sources(id INTEGER PRIMARY KEY);
+         INSERT INTO lookup.sources SELECT id FROM pages ORDER BY id;
+         CREATE TABLE lookup.targets(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+         INSERT INTO lookup.targets SELECT id,title FROM dump_target WHERE ns=0 ORDER BY id;",
+    );
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => {
+            db.execute_batch("DETACH lookup")?;
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(feature = "cli")]
+fn build_links(
+    db: &rusqlite::Connection,
+    identity: &str,
+    block_size: i64,
+    cache_pages: u32,
+) -> DumpResult<()> {
+    use rusqlite::OptionalExtension;
+    let last: i64 = db.query_row("SELECT COALESCE(MAX(rowid),0) FROM dump_link", [], |r| {
+        r.get(0)
+    })?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS link_progress(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL,
+            cursor INTEGER NOT NULL, total INTEGER NOT NULL, retained INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS pending_links(id INTEGER, target TEXT);",
+    )?;
+    let saved = db
+        .query_row(
+            "SELECT cursor,retained FROM link_progress
+             WHERE identity=?1 AND total=?2 AND cursor BETWEEN 0 AND total",
+            (identity, last),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let mut cursor = 0;
+    if let Some((position, retained)) = saved {
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM pending_links", [], |r| r.get(0))?;
+        if count == retained {
+            cursor = position;
+            println!("REUSE SQL links: {cursor}/{last} input rows, {retained} links");
+        }
+    }
+    if cursor == 0 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("DELETE FROM pending_links; DELETE FROM link_progress;")?;
+        tx.execute(
+            "INSERT INTO link_progress VALUES(1,?1,0,?2,0)",
+            (identity, last),
+        )?;
+        tx.commit()?;
+    }
+    let cached = cursor < last
+        && crate::runtime::phase("sql.links.lookups", || cache_link_lookups(db, cache_pages))?;
+    // CROSS JOIN fixes the outer loop to the dump's rowid range. Within each
+    // source this preserves the original link order, including duplicates.
+    let insert = if cached {
+        "INSERT INTO pending_links SELECT l.source_id,t.title
+         FROM dump_link l CROSS JOIN lookup.sources p CROSS JOIN lookup.targets t
+         WHERE l.rowid>?1 AND l.rowid<=?2 AND p.id=l.source_id AND t.id=l.target_id
+         ORDER BY l.rowid"
+    } else {
+        "INSERT INTO pending_links SELECT l.source_id,t.title
+         FROM dump_link l CROSS JOIN pages p CROSS JOIN dump_target t
+         WHERE l.rowid>?1 AND l.rowid<=?2 AND p.id=l.source_id AND t.id=l.target_id AND t.ns=0
+         ORDER BY l.rowid"
+    };
+    println!("SQL links: {cursor}/{last} input rows, cached lookups: {cached}");
+    while cursor < last {
+        crate::runtime::check_cancelled()?;
+        let end = cursor.saturating_add(block_size).min(last);
+        let written = crate::runtime::phase("sql.links.block", || -> DumpResult<usize> {
+            let tx = db.unchecked_transaction()?;
+            let written = tx.execute(insert, (cursor, end))?;
+            crate::runtime::check_cancelled()?;
+            tx.execute(
+                "UPDATE link_progress SET cursor=?1, retained=retained+?2",
+                (end, written),
+            )?;
+            tx.commit()?;
+            crate::runtime::phase_counts(Some(written as u64), None);
+            Ok(written)
+        })?;
+        cursor = end;
+        println!("SQL links: {cursor}/{last} input rows, {written} links in block");
+    }
+    if cached {
+        db.execute_batch("DETACH lookup")?;
+    }
+    Ok(())
+}
+
+/// Keep the last link checkpoint usable through category construction and
+/// index creation. A failed index build rolls back the rename as well.
+#[cfg(feature = "cli")]
+fn finish_relations(db: &rusqlite::Connection) -> DumpResult<()> {
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE pending_links RENAME TO links;
+         CREATE INDEX links_page ON links(id);
+         CREATE INDEX categories_page ON categories(id);
+         DROP TABLE link_progress;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cli"))]
+#[test]
+fn link_blocks_resume_without_duplicates_and_reject_stale_progress() {
+    use rusqlite::Connection;
+    for (identity, damage, resume) in [
+        ("v1", false, true),
+        ("v2", false, false),
+        ("v1", true, false),
+    ] {
+        let (directory, _) = super::export_directory(&std::env::temp_dir()).unwrap();
+        let path = directory.path.join("links.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE pages(id INTEGER PRIMARY KEY);
+                 INSERT INTO pages VALUES(1),(2);
+                 CREATE TABLE dump_target(id INTEGER PRIMARY KEY, ns INTEGER, title TEXT);
+                 INSERT INTO dump_target VALUES(3,0,'É'),(4,0,'Alias'),(5,14,'Category');
+                 CREATE TABLE dump_link(source_id INTEGER, target_id INTEGER);
+                 INSERT INTO dump_link VALUES(1,4),(2,3),(1,3),(1,3),(1,5),(3,3),(1,99);
+                 CREATE TABLE pending_links(id INTEGER, target TEXT);
+                 CREATE TRIGGER stop_block BEFORE INSERT ON pending_links
+                 WHEN NEW.id=1 AND NEW.target='É' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+            )
+            .unwrap();
+            let error = build_links(&db, "v1", 2, 1024).unwrap_err();
+            assert!(error.to_string().contains("stop"));
+            let progress: (i64, i64) = db
+                .query_row("SELECT cursor,retained FROM link_progress", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(progress, (2, 2));
+        }
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("DROP TRIGGER stop_block").unwrap();
+        if resume {
+            // A restart from the beginning would attempt to insert Alias again.
+            db.execute_batch(
+                "CREATE TRIGGER reject_replay BEFORE INSERT ON pending_links
+                 WHEN NEW.target='Alias' BEGIN SELECT RAISE(ABORT,'replayed'); END;",
+            )
+            .unwrap();
+        } else if damage {
+            db.execute_batch("DELETE FROM pending_links WHERE id=2")
+                .unwrap();
+        } else {
+            db.execute_batch("UPDATE pending_links SET target='stale'")
+                .unwrap();
+        }
+        // One cache page forces the disk-backed path on retry.
+        build_links(&db, identity, 2, 1).unwrap();
+        // Missing categories must leave the complete link checkpoint recoverable.
+        assert!(finish_relations(&db).is_err());
+        db.execute_batch("CREATE TABLE categories(id INTEGER, target TEXT)")
+            .unwrap();
+        build_links(&db, identity, 2, 1).unwrap();
+        finish_relations(&db).unwrap();
+        let rows = db
+            .prepare("SELECT id,target FROM links ORDER BY id,rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "Alias".into()),
+                (1, "É".into()),
+                (1, "É".into()),
+                (2, "É".into())
+            ]
+        );
+    }
+}
+
 /// Import verified SQL archives using the existing table and checkpoint contracts.
 /// The caller owns separate output/staging paths; collected inputs are read only.
 #[cfg(feature = "cli")]
@@ -622,7 +824,7 @@ pub fn import_graph(
             }
         }
         connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS dump_link_source ON dump_link(source_id);
+            "DROP INDEX IF EXISTS dump_link_source;
         CREATE INDEX IF NOT EXISTS dump_prop_page_name ON dump_prop(page_id,name);
         CREATE INDEX IF NOT EXISTS dump_page_ns_title ON dump_page(ns,title);
         CREATE INDEX IF NOT EXISTS dump_category_source ON dump_category(source_id);",
@@ -636,11 +838,10 @@ pub fn import_graph(
             return Err("Il dump non contiene voci".into());
         }
         connection.execute_batch(
-        "DROP TABLE IF EXISTS pages; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS categories;
+            "DROP TABLE IF EXISTS pages; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS categories;
         CREATE TABLE pages(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
-        CREATE TABLE links(id INTEGER,target TEXT);
         CREATE TABLE categories(id INTEGER,target TEXT);",
-    )?;
+        )?;
         let qids = connection
             .prepare("SELECT page_id,value FROM dump_prop WHERE name='wikibase_item'")?
             .query_map([], |row| {
@@ -668,9 +869,26 @@ pub fn import_graph(
             drop(insert);
             transaction.commit()?;
         }
-        connection.execute_batch("INSERT INTO links SELECT l.source_id,t.title FROM dump_link l JOIN dump_target t ON t.id=l.target_id
-        JOIN dump_page p ON p.id=l.source_id WHERE t.ns=0 AND p.ns=0 AND p.redirect=0;
-        INSERT INTO categories SELECT c.source_id,COALESCE(t.title,c.title) FROM dump_category c LEFT JOIN dump_target t ON t.id=c.target_id
+        drop(qids);
+        let link_identity = serde_json::to_string(&json!([
+            "links_v1",
+            database,
+            release,
+            manifest["files"]["page"]["sha256_local"],
+            manifest["files"]["pagelinks"]["sha256_local"],
+            manifest["files"]["linktarget"]["sha256_local"]
+        ]))?;
+        crate::runtime::phase("sql.links", || {
+            // Use at most a third of the effective cgroup ceiling for 4 KiB
+            // lookup pages. Release them before building categories.
+            let ceiling = crate::runtime::memory_ceiling()
+                .ok()
+                .and_then(|(_, limit)| limit)
+                .unwrap_or(crate::runtime::PIPELINE_MEMORY_MAX_BYTES);
+            let cache_pages = (ceiling / 3 / 4096).clamp(1, u64::from(u32::MAX - 1)) as u32;
+            build_links(&connection, &link_identity, 1_000_000, cache_pages)
+        })?;
+        connection.execute_batch("INSERT INTO categories SELECT c.source_id,COALESCE(t.title,c.title) FROM dump_category c LEFT JOIN dump_target t ON t.id=c.target_id
         JOIN dump_page p ON p.id=c.source_id WHERE p.ns=0 AND p.redirect=0 AND (t.ns=14 OR c.title IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM dump_page h JOIN dump_prop hp ON hp.page_id=h.id WHERE h.ns=14 AND hp.name='hiddencat' AND h.title=COALESCE(t.title,c.title));")?;
         let redirects = connection
@@ -692,9 +910,7 @@ pub fn import_graph(
                 parents.entry(row.get(0)?).or_default().push(row.get(1)?);
             }
         }
-        connection.execute_batch(
-            "CREATE INDEX links_page ON links(id); CREATE INDEX categories_page ON categories(id);",
-        )?;
+        crate::runtime::phase("sql.relation_indexes", || finish_relations(&connection))?;
         let start = format!(
             "{}-{}-{}T00:00:00+00:00",
             &release[..4],
