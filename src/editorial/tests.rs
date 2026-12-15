@@ -439,6 +439,24 @@ fn oauth_server_exchange_uses_form_secret_and_bearer_profile_only() {
 
 #[test]
 fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
+    check_orphan_vote(false);
+}
+
+#[test]
+fn orphan_vote_works_with_an_existing_star_rating_table() {
+    check_orphan_vote(true);
+}
+
+const LEGACY_VOTE_SCHEMA: &str = "CREATE TABLE orphan_votes (
+    user_id BIGINT NOT NULL, language VARCHAR(20) NOT NULL, target_id BIGINT NOT NULL,
+    stars SMALLINT NOT NULL CHECK (stars BETWEEN 1 AND 5), voted_at VARCHAR(32) NOT NULL,
+    dataset VARCHAR(255) NOT NULL, sort_order VARCHAR(32) NOT NULL,
+    list_page BIGINT NOT NULL, page_position BIGINT NOT NULL,
+    PRIMARY KEY (user_id, language, target_id))";
+const LEGACY_VOTE: &str = "INSERT INTO orphan_votes VALUES
+    (123,'vec',2,3,'2026-10-01T10:00:00Z','vec.json','length-desc',1,2)";
+
+fn check_orphan_vote(legacy: bool) {
     let mut f = Fixture::new();
     enable_oauth(&mut f);
     let sign_in = |user_id, username: &str| {
@@ -491,6 +509,14 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
         StatusCode::UNAUTHORIZED
     );
     assert!(!f.root.join("reviews.sqlite").exists());
+    let table = if legacy {
+        let db = rusqlite::Connection::open(f.root.join("reviews.sqlite")).unwrap();
+        db.execute_batch(LEGACY_VOTE_SCHEMA).unwrap();
+        db.execute_batch(LEGACY_VOTE).unwrap();
+        "orphan_binary_votes"
+    } else {
+        "orphan_votes"
+    };
     let first = cards(&alice, "candidates-desc", 16);
     assert!(first["positive"].is_null());
     let body = json!({"positive":true,"receipt":first["receipt"]});
@@ -533,11 +559,11 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
 
     let db = rusqlite::Connection::open(f.root.join("reviews.sqlite")).unwrap();
     let votes: u64 = db
-        .query_row("SELECT count(*) FROM orphan_votes", [], |r| r.get(0))
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap();
     assert_eq!(votes, 1);
     let vote: (u64, String, u64, bool, String, String, String, u64, u64) = db.query_row(
-        "SELECT user_id,language,target_id,positive,voted_at,dataset,sort_order,list_page,page_position FROM orphan_votes",
+        &format!("SELECT user_id,language,target_id,positive,voted_at,dataset,sort_order,list_page,page_position FROM {table}"),
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
     ).unwrap();
     assert_eq!(
@@ -575,6 +601,14 @@ fn orphan_vote_uses_authenticated_identity_and_rendered_rank() {
     );
     assert!(cards(&renamed, "length-desc", 32)["positive"].is_null());
     assert_eq!(cards(&bob, "candidates-desc", 16)["positive"], false);
+    if legacy {
+        assert_eq!(
+            db.query_row("SELECT stars FROM orphan_votes", [], |row| row
+                .get::<_, u8>(0))
+                .unwrap(),
+            3
+        );
+    }
 }
 
 #[test]
@@ -972,6 +1006,36 @@ fn mariadb_persistence_conflicts_and_rollback_on_isolated_test_database() {
     assert!(votes.votes(123, "vec", &[1]).unwrap().is_empty());
     let mut reopened = f.app.database.connect_votes().unwrap();
     assert!(reopened.votes(123, "vec", &[1]).unwrap().is_empty());
+    connection.query_drop("DROP TABLE orphan_votes").unwrap();
+
+    connection
+        .query_drop("DROP TABLE IF EXISTS orphan_binary_votes")
+        .unwrap();
+    connection.query_drop(LEGACY_VOTE_SCHEMA).unwrap();
+    connection.query_drop(LEGACY_VOTE).unwrap();
+    let legacy_context = votes::VoteContext {
+        target_id: 2,
+        ..context
+    };
+    let mut votes = f.app.database.connect_votes().unwrap();
+    assert!(votes.votes(123, "vec", &[2]).unwrap().is_empty());
+    votes.save_vote(123, &legacy_context, false).unwrap();
+    let mut reopened = f.app.database.connect_votes().unwrap();
+    assert_eq!(
+        reopened.votes(123, "vec", &[2]).unwrap(),
+        BTreeMap::from([(2, false)])
+    );
+    reopened.delete_vote(123, &legacy_context).unwrap();
+    assert!(reopened.votes(123, "vec", &[2]).unwrap().is_empty());
+    assert_eq!(
+        connection
+            .query_first::<u8, _>("SELECT stars FROM orphan_votes")
+            .unwrap(),
+        Some(3)
+    );
+    connection
+        .query_drop("DROP TABLE orphan_binary_votes")
+        .unwrap();
     connection.query_drop("DROP TABLE orphan_votes").unwrap();
 }
 

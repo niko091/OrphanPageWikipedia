@@ -374,6 +374,7 @@ test('orphan votes preview before login, survive a successful login and toggle o
   let releaseSave=()=>{};
   const savingGate=new Promise<void>(resolve=>{releaseSave=resolve;});
   const votes=new Map<number,boolean>(),submitted: Record<string,unknown>[]=[];
+  let voteStorageAvailable=true;
   await page.route('**/api/auth/session',route=>route.fulfill({json:{enabled:true,username:signedIn?'Test editor':null}}));
   await page.route('**/api/auth/login?*',route=>{
     const returnTo=new URL(route.request().url()).searchParams.get('return_to');
@@ -394,12 +395,12 @@ test('orphan votes preview before login, survive a successful login and toggle o
   await page.route('**/api/pages',async route=>{
     const response=await route.fetch(), result: unknown=await response.json(), query: unknown=route.request().postDataJSON();
     assert(record(result)&&record(query)&&Array.isArray(result.pages)&&typeof query.offset==='number');
-    result.orphan_voting=Object.fromEntries(result.pages.map((item: unknown,index: number)=>{
+    result.orphan_voting=voteStorageAvailable?Object.fromEntries(result.pages.map((item: unknown,index: number)=>{
       assert(record(item)&&typeof item.page_id==='number');
       const context=JSON.stringify({target_id:item.page_id,dataset:query.dataset,sort_order:query.order,
         list_page:Number(query.offset)/16+1,page_position:index+1});
       return [item.page_id,{positive:signedIn?votes.get(item.page_id)??null:null,receipt:{context,signature:Array(32).fill(123)}}];
-    }));
+    })):null;
     await route.fulfill({response,json:result});
   });
   await page.route('**/api/orphan-votes',async route=>{
@@ -509,6 +510,11 @@ test('orphan votes preview before login, survive a successful login and toggle o
   await expect(card.locator('.candidate-rating')).toHaveAttribute('aria-label',/Sign in with Wikimedia to vote/);
   await expect(translatedNegative).toBeEnabled();
   await expect(translatedNegative).toHaveAttribute('aria-pressed','false');
+  signedIn=true;
+  voteStorageAvailable=false;
+  await open(page,site,'/deorphanize/vec');
+  await expect(translatedNegative).toBeDisabled();
+  await expect(card.locator('.candidate-rating-status')).toHaveText('Voting is unavailable.');
 });
 
 test('hidden pages opens independent options with keyboard and mobile support', async ({page, site, traffic}, testInfo) => {

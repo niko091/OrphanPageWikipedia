@@ -530,7 +530,11 @@ function orphanRating(page: PageObservation) {
       status.textContent=t(voteError(error));render();
     });
   }
-  if(vote?.saving)follow(vote.saving);else render();
+  if(vote?.saving)follow(vote.saving);
+  else {
+    if(!vote)status.textContent=t('Votazione non disponibile.');
+    render();
+  }
   return {group,status};
 }
 function disableOrphanRatings() {

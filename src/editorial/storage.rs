@@ -1,6 +1,6 @@
 use super::{votes::VoteContext, *};
 
-const VOTE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS orphan_votes (
+const VOTE_SCHEMA: &str = "(
     user_id BIGINT NOT NULL, language VARCHAR(20) NOT NULL, target_id BIGINT NOT NULL,
     positive BOOLEAN NOT NULL CHECK (positive IN (0, 1)), voted_at VARCHAR(32) NOT NULL,
     dataset VARCHAR(255) NOT NULL, sort_order VARCHAR(32) NOT NULL,
@@ -86,10 +86,39 @@ impl ReviewDatabase {
         })
     }
 
-    pub(super) fn connect_votes(&self) -> ReviewResult<Storage> {
+    pub(super) fn connect_votes(&self) -> ReviewResult<VoteStorage> {
         let mut storage = self.open()?;
-        storage.execute(VOTE_SCHEMA, &[])?;
-        Ok(storage)
+        const CURRENT: &str = "orphan_votes";
+        storage.execute(
+            &format!("CREATE TABLE IF NOT EXISTS {CURRENT} {VOTE_SCHEMA}"),
+            &[],
+        )?;
+        let legacy = match &mut storage {
+            Storage::Sqlite(db) => db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orphan_votes') WHERE name='stars')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|_| ReviewError::unavailable())?,
+            Storage::Mysql(db) => db
+                .query_first::<mysql::Row, _>("SHOW COLUMNS FROM orphan_votes LIKE 'stars'")
+                .map_err(|_| ReviewError::unavailable())?
+                .is_some(),
+        };
+        // Keep historical 1–5 ratings intact. Binary votes have no equivalent
+        // for every historical rating and use their own table on legacy installs.
+        let table = if legacy {
+            let table = "orphan_binary_votes";
+            storage.execute(
+                &format!("CREATE TABLE IF NOT EXISTS {table} {VOTE_SCHEMA}"),
+                &[],
+            )?;
+            table
+        } else {
+            CURRENT
+        };
+        Ok(VoteStorage { storage, table })
     }
 
     pub(super) fn connect(&self) -> ReviewResult<Storage> {
@@ -156,7 +185,12 @@ pub(super) enum Storage {
     Mysql(mysql::Conn),
 }
 
-impl Storage {
+pub(super) struct VoteStorage {
+    storage: Storage,
+    table: &'static str,
+}
+
+impl VoteStorage {
     pub(super) fn votes(
         &mut self,
         user_id: u64,
@@ -164,24 +198,25 @@ impl Storage {
         ids: &[u64],
     ) -> ReviewResult<BTreeMap<u64, bool>> {
         let markers = vec!["?"; ids.len()].join(",");
-        let sql = format!("SELECT target_id, positive FROM orphan_votes WHERE user_id=? AND language=? AND target_id IN ({markers})");
+        let table = self.table;
+        let sql = format!("SELECT target_id, positive FROM {table} WHERE user_id=? AND language=? AND target_id IN ({markers})");
         let mut values = vec![user_id.into(), language.into()];
         values.extend(ids.iter().copied().map(SqlValue::from));
-        match self {
-            Self::Sqlite(db) => {
+        match &mut self.storage {
+            Storage::Sqlite(db) => {
                 let mut statement = db.prepare(&sql).map_err(|_| ReviewError::unavailable())?;
                 let rows = statement
                     .query_map(
-                        rusqlite::params_from_iter(Self::sqlite_parameters(&values)),
+                        rusqlite::params_from_iter(Storage::sqlite_parameters(&values)),
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .map_err(|_| ReviewError::unavailable())?;
                 rows.collect::<Result<_, _>>()
                     .map_err(|_| ReviewError::unavailable())
             }
-            Self::Mysql(db) => {
+            Storage::Mysql(db) => {
                 let rows: Vec<(u64, bool)> = db
-                    .exec(&sql, Self::mysql_parameters(&values))
+                    .exec(&sql, Storage::mysql_parameters(&values))
                     .map_err(|_| ReviewError::unavailable())?;
                 Ok(rows.into_iter().collect())
             }
@@ -207,21 +242,23 @@ impl Storage {
             context.list_page.into(),
             context.page_position.into(),
         ];
-        let insert =
-            format!("INSERT INTO orphan_votes ({VOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)");
-        let update = match self {
-            Self::Sqlite(_) => "ON CONFLICT (user_id, language, target_id) DO UPDATE SET positive=excluded.positive, voted_at=excluded.voted_at,
+        let table = self.table;
+        let insert = format!("INSERT INTO {table} ({VOTE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)");
+        let update = match &self.storage {
+            Storage::Sqlite(_) => "ON CONFLICT (user_id, language, target_id) DO UPDATE SET positive=excluded.positive, voted_at=excluded.voted_at,
                 dataset=excluded.dataset, sort_order=excluded.sort_order, list_page=excluded.list_page, page_position=excluded.page_position",
-            Self::Mysql(_) => "ON DUPLICATE KEY UPDATE positive=VALUES(positive), voted_at=VALUES(voted_at),
+            Storage::Mysql(_) => "ON DUPLICATE KEY UPDATE positive=VALUES(positive), voted_at=VALUES(voted_at),
                 dataset=VALUES(dataset), sort_order=VALUES(sort_order), list_page=VALUES(list_page), page_position=VALUES(page_position)",
         };
-        self.execute(&format!("{insert} {update}"), &values)?;
+        self.storage
+            .execute(&format!("{insert} {update}"), &values)?;
         Ok(())
     }
 
     pub(super) fn delete_vote(&mut self, user_id: u64, context: &VoteContext) -> ReviewResult<()> {
-        self.execute(
-            "DELETE FROM orphan_votes WHERE user_id=? AND language=? AND target_id=?",
+        let table = self.table;
+        self.storage.execute(
+            &format!("DELETE FROM {table} WHERE user_id=? AND language=? AND target_id=?"),
             &[
                 user_id.into(),
                 context.language.as_str().into(),
@@ -230,7 +267,9 @@ impl Storage {
         )?;
         Ok(())
     }
+}
 
+impl Storage {
     fn sqlite_parameters(values: &[SqlValue]) -> Vec<rusqlite::types::Value> {
         values
             .iter()
