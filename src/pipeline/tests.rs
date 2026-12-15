@@ -1321,3 +1321,26 @@ fn benchmark_runs_fresh_copies_and_rejects_mismatch_mutation_and_failure() {
     assert!(benchmark(options("invalid")).is_err());
     assert!(!f.root.join("invalid").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn linked_staging_requires_matching_graph_and_never_owns_external_archives() {
+    let mut f = Fixture::new();
+    f.run().unwrap();
+    f.reset();
+    let stage = f.options.work_dir.join("vecwiki-20261001.sqlite");
+    let original = f.root.join("borrowed.sqlite");
+    std::fs::rename(&stage, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &stage).unwrap();
+    f.options.collection_database = Some(f.root.join("destination.sqlite"));
+    let before = std::fs::read(&original).unwrap();
+    f.run().unwrap();
+    assert!(!f.steps.calls.iter().any(|args| matches!(
+        args[0].as_str(),
+        "fetch-dumps" | "import-dumps" | "import-history"
+    )));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    std::fs::remove_file(f.options.import_dir.join("vec-raw.json")).unwrap();
+    assert!(f.run().unwrap_err().to_string().contains("esterno"));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+}

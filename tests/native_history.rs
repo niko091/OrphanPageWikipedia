@@ -594,3 +594,38 @@ fn streamed_activity_matches_reference_for_ties_gaps_and_fractional_times() {
         assert_eq!(row["creator_prior_articles"], [0, 1, 1, 3, 4, 5][index]);
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn linked_stage_reuses_both_verified_passes_without_consuming_any_source() {
+    let source = Workspace::new(2);
+    let name = "part.tsv.bz2";
+    let archive = source.partition(name, &[revision(1, 42, "2020-01-01 00:00:00")]);
+    let manifest = source.manifest(json!({name:archive}));
+    let expected = source.import(&manifest, HistoryOptions::default()).unwrap();
+    let path = source.0.join("vecwiki-20261001.sqlite");
+    let before = fs::read(&path).unwrap();
+    let dir = source.0.join("linked");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&path, dir.join("vecwiki-20261001.sqlite")).unwrap();
+    let output = dir.join("result.json");
+    fs::remove_file(source.0.join(name)).unwrap();
+    let run = || import_history(&manifest, &output, &dir, HistoryOptions::default());
+    run().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&output).unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    for phase in ["activity", "initial"] {
+        let c = source.db();
+        c.execute(
+            "UPDATE history_imported SET sha256='stale' WHERE phase=?",
+            [phase],
+        )
+        .unwrap();
+        let stale = fs::read(&path).unwrap();
+        assert!(run().unwrap_err().to_string().contains(phase));
+        assert_eq!(fs::read(&path).unwrap(), stale);
+    }
+}

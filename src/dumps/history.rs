@@ -346,6 +346,9 @@ pub(super) fn scan_history(
             );
             return Ok(());
         }
+        if connection.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(format!("Checkpoint History mancante o obsoleto: {name} {phase}").into());
+        }
         let table = if initial {
             "history_initial"
         } else {
@@ -1006,11 +1009,18 @@ pub fn import_history(
                 }
             }
         }
+        // Linked checkpoints belong to another run. Only temp tables may be
+        // written, and both passes must already match this exact manifest.
+        let borrowed = stage.is_symlink();
         let connection = rusqlite::Connection::open_with_flags(
             &stage,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            if borrowed {
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            } else {
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            },
         )?;
-        let private_stage = super::collection_area(work_dir, "staging")?;
+        let private_stage = !borrowed && super::collection_area(work_dir, "staging")?;
         // A completed private import may have released these bulky working
         // tables. If its supplement must be rebuilt, scan the archives anew;
         // table checkpoints alone cannot stand in for retired rows.
@@ -1018,16 +1028,39 @@ pub fn import_history(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('history_initial','history_page_event','history_edit','history_creation')",
             [], |r| r.get::<_, u64>(0),
         )? != 4;
-        connection.execute_batch(&format!("PRAGMA temp_store=FILE; PRAGMA cache_size=-{}; BEGIN;
+        connection.execute_batch(&format!(
+            "PRAGMA temp_store=FILE; PRAGMA cache_size=-{};",
+            options.cache_mib * 1024
+        ))?;
+        if borrowed {
+            let count: usize =
+                connection.query_row("SELECT COUNT(*) FROM history_imported", [], |row| {
+                    row.get(0)
+                })?;
+            if count != files.len() * 2
+                || files
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != files.len()
+            {
+                return Err(
+                    "Partizioni History non corrispondenti allo staging in sola lettura".into(),
+                );
+            }
+        } else {
+            connection.execute_batch("BEGIN;
         CREATE TABLE IF NOT EXISTS history_imported(file TEXT NOT NULL,phase TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(file,phase));
         CREATE TABLE IF NOT EXISTS history_initial(file TEXT NOT NULL,page_id INTEGER NOT NULL,revision_id INTEGER NOT NULL,at TEXT NOT NULL,user_id INTEGER,hidden INTEGER NOT NULL,groups TEXT,tags TEXT,registration TEXT,page_created TEXT,page_first TEXT,before_creation INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS history_page_event(file TEXT NOT NULL,page_id INTEGER NOT NULL,event TEXT NOT NULL,at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history_edit(file TEXT NOT NULL,revision_id INTEGER NOT NULL,user_id INTEGER NOT NULL,at TEXT NOT NULL,namespace INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS history_creation(file TEXT NOT NULL,page_id INTEGER NOT NULL,created TEXT NOT NULL,PRIMARY KEY(file,page_id,created));", options.cache_mib*1024))?;
-        if history_rows_retired {
-            connection.execute("DELETE FROM history_imported", [])?;
+        CREATE TABLE IF NOT EXISTS history_creation(file TEXT NOT NULL,page_id INTEGER NOT NULL,created TEXT NOT NULL,PRIMARY KEY(file,page_id,created));")?;
+            if history_rows_retired {
+                connection.execute("DELETE FROM history_imported", [])?;
+            }
+            connection.execute_batch("COMMIT")?;
         }
-        connection.execute_batch("COMMIT")?;
         let file = |name: &str| {
             manifest
                 .files
@@ -1077,7 +1110,8 @@ pub fn import_history(
                     .optional()?
                     .as_deref()
                     == Some(&format!("{digest}:{HISTORY_RULE}"));
-            if !consumed
+            if !borrowed
+                && !consumed
                 && (!path.is_file()
                     || Some(path.metadata()?.len()) != data["bytes"].as_u64()
                     || DumpClient::<WikimediaHttp>::verified_sha256(path, None, Some(digest))?
@@ -1150,8 +1184,10 @@ pub fn import_history(
             )?;
             // Both passes are durable. The archive is no longer needed even if
             // metrics or supplement publication is interrupted afterwards.
-            if let Some(root) = &downloads {
-                super::remove_consumed_download(root, data)?;
+            if !borrowed {
+                if let Some(root) = &downloads {
+                    super::remove_consumed_download(root, data)?;
+                }
             }
         }
         eprintln!("MediaWiki History {database}: counting pre-creation activity");

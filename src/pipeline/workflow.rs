@@ -126,6 +126,12 @@ fn clear_collection_area(folder: &Path, role: &str, identity: &Value) -> Pipelin
         let kind = entry.file_type()?;
         if kind.is_dir() {
             std::fs::remove_dir_all(entry.path())?;
+        } else if role == "staging"
+            && kind.is_symlink()
+            && entry.path().extension().is_some_and(|ext| ext == "sqlite")
+        {
+            // Unlink only the private reference, never its borrowed database.
+            std::fs::remove_file(entry.path())?;
         } else if kind.is_file() {
             dumps::remove_owned_file(folder, &entry.path())?;
         } else {
@@ -387,7 +393,27 @@ pub(super) fn workflow(options: &PipelineOptions, steps: &mut impl Steps) -> Pip
     let mut manifests = BTreeMap::new();
     let mut graph_paths = Vec::new();
     for (language, database) in &options.selected {
-        if options.collection_database.is_some() {
+        let stage = options
+            .work_dir
+            .join(format!("{database}-{}.sqlite", options.sql_release));
+        let borrowed = stage.is_symlink();
+        if borrowed {
+            let (path, meta) = manifest_for(options, language, database)
+                .ok_or("Manifest dello staging esterno mancante")?;
+            if options.force
+                || imported_reason(
+                    &options.import_dir.join(format!("{language}-raw.json")),
+                    &options.import_dir.join(format!("{language}-history.json")),
+                    &stage,
+                    &path,
+                    &meta,
+                    false,
+                ) != "verified_reuse"
+            {
+                return Err(format!("Staging SQL esterno non riutilizzabile: {language}").into());
+            }
+            steps.log(&format!("REUSE {language} linked SQL staging (read-only)"))?;
+        } else if options.collection_database.is_some() {
             let imported = manifest_for(options, language, database).is_some_and(|(path, meta)| {
                 imported_reason(
                     &options.import_dir.join(format!("{language}-raw.json")),
@@ -418,16 +444,13 @@ pub(super) fn workflow(options: &PipelineOptions, steps: &mut impl Steps) -> Pip
         manifests.insert(language.clone(), manifest_sha.clone());
         let graph = options.import_dir.join(format!("{language}-raw.json"));
         let history = options.import_dir.join(format!("{language}-history.json"));
-        let stage = options
-            .work_dir
-            .join(format!("{database}-{}.sqlite", options.sql_release));
         let inputs = json!({"manifest_sha256":manifest_sha,"graph":path_text(&graph),"history":path_text(&history),"stage":path_text(&stage),"history_rule":dumps::HISTORY_RULE});
         let outputs = vec![graph.clone(), history.clone(), stage.clone()];
         let key = format!("import:{language}");
         let saved = state.reason(&key, &inputs, &outputs);
         let reason = if options.force {
             "forced"
-        } else if saved == "verified_reuse" {
+        } else if !borrowed && saved == "verified_reuse" {
             saved
         } else {
             imported_reason(&graph, &history, &stage, &manifest, &metadata, true)
@@ -492,7 +515,7 @@ pub(super) fn workflow(options: &PipelineOptions, steps: &mut impl Steps) -> Pip
             }
         }
         state.save(&key, inputs, &outputs)?;
-        if options.collection_database.is_some() {
+        if !borrowed && options.collection_database.is_some() {
             remove_downloads(&manifest, &metadata, &options.dump_root)?;
         }
         graph_paths.push(graph);
