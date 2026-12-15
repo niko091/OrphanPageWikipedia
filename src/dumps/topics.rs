@@ -80,6 +80,11 @@ impl TopicWorker {
         crate::runtime::configure_child_tracing(&mut command);
         command
             .arg(model)
+            .arg(
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .to_string(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -283,12 +288,14 @@ impl TopicModel for NativeTopicModel {
                         probabilities: Vec::with_capacity(count as usize),
                     };
                     for _ in 0..count {
-                        prediction.labels.push(self.worker.read_string(1048576)?);
-                        let probability = self
-                            .worker
-                            .read_string(64)?
-                            .parse::<f32>()
-                            .map_err(|e| e.to_string())?;
+                        let id = self.worker.read_u32()? as usize;
+                        prediction.labels.push(
+                            self.labels
+                                .get(id)
+                                .ok_or("Etichetta fastText sconosciuta")?
+                                .clone(),
+                        );
+                        let probability = f32::from_bits(self.worker.read_u32()?);
                         if !probability.is_finite() {
                             return Err("Probabilità fastText non finita".into());
                         }

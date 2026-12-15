@@ -1,10 +1,13 @@
 // Local worker for the pinned upstream fastText 0.9.3 engine. Rust communicates
 // through bounded request batches; no foreign pointers cross the boundary.
 #include "fasttext.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
-#include <iomanip>
+#include <cstring>
+#include <future>
+#include <unordered_map>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -66,8 +69,9 @@ int main(int argc, char **argv) {
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
   try {
-    if (argc != 2)
+    if (argc != 3)
       throw std::runtime_error("Expected one verified model path");
+    const auto workers = std::clamp(std::stoi(argv[2]), 1, 32);
     fasttext::FastText model;
     model.loadModel(argv[1]);
     if (model.getArgs().model != fasttext::model_name::sup)
@@ -77,8 +81,12 @@ int main(int argc, char **argv) {
       throw std::runtime_error("Expected all 64 approved topic labels");
     write_u32(0);
     write_u32(static_cast<std::uint32_t>(dictionary->nlabels()));
-    for (std::int32_t i = 0; i < dictionary->nlabels(); ++i)
-      write_string(dictionary->getLabel(i));
+    std::unordered_map<std::string, std::uint32_t> label_ids;
+    for (std::int32_t i = 0; i < dictionary->nlabels(); ++i) {
+      const auto label = dictionary->getLabel(i);
+      label_ids.emplace(label, i);
+      write_string(label);
+    }
     std::cout.flush();
     while (true) {
       const auto operation = std::cin.get();
@@ -94,21 +102,34 @@ int main(int argc, char **argv) {
         const auto inputs = read_batch(10000);
         write_u32(0);
         write_u32(static_cast<std::uint32_t>(inputs.size()));
-        for (const auto &input : inputs) {
-          // The frozen Python batch adapter appends one newline per input too.
-          std::istringstream stream(input + "\n");
-          std::vector<std::pair<fasttext::real, std::string>> predictions;
-          model.predictLine(stream, predictions, -1, 0.0);
+        // A shared read-only model, with independent prediction state per line.
+        // Return results in request order regardless of worker completion order.
+        using Scores = std::vector<std::pair<fasttext::real, std::string>>;
+        std::vector<Scores> results(inputs.size());
+        const auto count = std::min<std::size_t>(workers, 1 + inputs.size() / 128);
+        const auto predict = [&](std::size_t offset) {
+          for (auto i = offset; i < inputs.size(); i += count) {
+            std::istringstream stream(inputs[i] + "\n");
+            model.predictLine(stream, results[i], -1, 0.0);
+          }
+        };
+        std::vector<std::future<void>> tasks;
+        for (std::size_t i = 1; i < count; ++i)
+          tasks.push_back(std::async(std::launch::async, predict, i));
+        predict(0);
+        for (auto &task : tasks)
+          task.get();
+        for (const auto &predictions : results) {
           if (predictions.size() > 64)
             throw std::runtime_error("Unexpected fastText prediction size");
           write_u32(0);
           write_u32(static_cast<std::uint32_t>(predictions.size()));
           for (const auto &prediction : predictions) {
-            write_string(prediction.second);
-            std::ostringstream probability;
-            probability << std::setprecision(std::numeric_limits<fasttext::real>::max_digits10)
-                        << prediction.first;
-            write_string(probability.str());
+            write_u32(label_ids.at(prediction.second));
+            std::uint32_t bits;
+            static_assert(sizeof(bits) == sizeof(prediction.first));
+            std::memcpy(&bits, &prediction.first, sizeof(bits));
+            write_u32(bits);
           }
         }
       } else {
