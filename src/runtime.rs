@@ -18,7 +18,7 @@ use std::{
 static SIGNAL: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-/// Decimal GB: the pipeline and all descendants share this ceiling.
+/// Default aggregate ceiling in decimal bytes, overridden by an explicit CLI budget.
 pub const PIPELINE_MEMORY_MAX_BYTES: u64 = 8_000_000_000;
 
 fn cgroup_location(membership: &str, mounts: &str) -> Result<(PathBuf, PathBuf), String> {

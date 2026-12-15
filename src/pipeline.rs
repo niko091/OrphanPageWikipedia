@@ -92,7 +92,7 @@ pub fn run(mut options: PipelineOptions) -> PipelineResult<()> {
         || !(1..=10000).contains(&options.topic_batch_size)
         || !(1..=65536).contains(&options.history_cache_mib)
         || !(1..=10000000).contains(&options.history_commit_rows)
-        || !(67_108_864..=runtime::PIPELINE_MEMORY_MAX_BYTES).contains(&options.memory_limit_bytes)
+        || !(67_108_864..=i64::MAX as u64).contains(&options.memory_limit_bytes)
     {
         return Err("Controlli operativi non validi".into());
     }

@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 #[test]
-fn pipeline_memory_ceiling_defaults_to_eight_decimal_gb_and_can_only_be_lowered() {
+fn pipeline_memory_ceiling_defaults_to_eight_decimal_gb_and_accepts_explicit_larger_hosts() {
     let pipeline = |value: Option<&str>| {
         let mut args = vec![
             "orphanwiki",
@@ -34,7 +34,8 @@ fn pipeline_memory_ceiling_defaults_to_eight_decimal_gb_and_can_only_be_lowered(
     invocation.limit_pipeline_memory(Path::new(".")).unwrap();
     assert!(pipeline(Some("128000000")).is_ok());
     assert_eq!(pipeline(Some("0")).unwrap_err().exit_code(), 2);
-    assert_eq!(pipeline(Some("8000000001")).unwrap_err().exit_code(), 2);
+    assert!(pipeline(Some("90000000000")).is_ok());
+    assert!(pipeline(Some("18446744073709551615")).is_err());
 }
 
 #[test]

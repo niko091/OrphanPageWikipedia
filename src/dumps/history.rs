@@ -852,6 +852,100 @@ impl HistoryActivity {
 }
 
 #[cfg(feature = "cli")]
+type HistoryEdit = (i64, Option<chrono::NaiveDateTime>, i32);
+
+/// The caller holds a read transaction. In rollback-journal mode this pins
+/// the same database contents for all readers until the merge is complete.
+/// A rowid range bounds each allocation even if there are gaps in the table.
+#[cfg(feature = "cli")]
+fn parallel_history_edits(
+    db: &rusqlite::Connection,
+    budget: u64,
+    workers: usize,
+) -> DumpResult<Option<impl Iterator<Item = HistoryEdit>>> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let Some(path) = db.path().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if workers < 2
+        || db.is_autocommit()
+        || db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))? != "delete"
+    {
+        return Ok(None);
+    }
+    let (first, last): (i64, i64) = db.query_row(
+        "SELECT coalesce((SELECT min(rowid) FROM history_edit),0),
+                coalesce((SELECT max(rowid) FROM history_edit),0)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if first < 1
+        || last < 100_000
+        || last as u64 > usize::MAX as u64
+        || last as u64 > budget / std::mem::size_of::<HistoryEdit>() as u64
+    {
+        return Ok(None);
+    }
+    let width = (last as usize).div_ceil(workers);
+    let path = std::fs::canonicalize(path)?;
+    let signature = super::file_signature(&path)?;
+    eprintln!("History: sorting up to {last} edits with {workers} readers");
+    let mut runs = std::thread::scope(|scope| -> DumpResult<_> {
+        let mut handles = Vec::new();
+        for start in (0..last as usize).step_by(width) {
+            let path = &path;
+            let end = (start + width).min(last as usize);
+            handles.push(std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> DumpResult<_> {
+                    let reader = rusqlite::Connection::open_with_flags(
+                        path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    let mut query = reader.prepare(
+                        "SELECT user_id,at,namespace FROM history_edit WHERE rowid>? AND rowid<=?",
+                    )?;
+                    let mut rows = query.query((start, end))?;
+                    let mut edits = Vec::new();
+                    edits.try_reserve_exact(end - start)?;
+                    while let Some(row) = rows.next()? {
+                        crate::runtime::check_cancelled()?;
+                        edits.push((
+                            row.get::<_, i64>(0)?,
+                            parse_history_time(row.get_ref(1)?.as_str()?).ok(),
+                            row.get::<_, i32>(2)?,
+                        ));
+                    }
+                    edits.sort_unstable();
+                    Ok(edits.into_iter())
+                },
+            )?);
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "Lettore History interrotto")?)
+            .collect::<DumpResult<Vec<_>>>()
+    })?;
+    if signature != super::file_signature(&path)? {
+        return Err("Staging History modificato durante la lettura".into());
+    }
+    // A single head per run. None sorts first, as NULL does in SQLite.
+    let mut heap = BinaryHeap::new();
+    for (index, run) in runs.iter_mut().enumerate() {
+        if let Some(edit) = run.next() {
+            heap.push(Reverse((edit, index)));
+        }
+    }
+    Ok(Some(std::iter::from_fn(move || {
+        let Reverse((edit, index)) = heap.pop()?;
+        if let Some(next) = runs[index].next() {
+            heap.push(Reverse((next, index)));
+        }
+        Some(edit)
+    })))
+}
+
+#[cfg(feature = "cli")]
 fn history_creator_metrics(
     connection: &rusqlite::Connection,
     users: &std::collections::BTreeSet<i64>,
@@ -878,6 +972,14 @@ fn history_creator_metrics(
         )?;
         let transaction = connection.unchecked_transaction()?;
         {
+            let budget = crate::runtime::memory_ceiling()
+                .ok()
+                .and_then(|(_, cap)| cap)
+                .map_or(64 * 1024 * 1024, |cap| cap / 3);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(32);
+            let mut merged = parallel_history_edits(&transaction, budget, workers)?;
             let mut edit_query = transaction.prepare(
                 "SELECT user_id,at,namespace FROM history_edit
                  ORDER BY user_id,history_time_key(at)",
@@ -889,8 +991,11 @@ fn history_creator_metrics(
                 transaction.prepare("INSERT INTO history_metrics VALUES(?,?,?,?,?)")?;
             let mut edits = edit_query.query([])?;
             let mut targets = target_query.query([])?;
-            let next_edit = |rows: &mut rusqlite::Rows<'_>| -> DumpResult<_> {
+            let mut next_edit = |rows: &mut rusqlite::Rows<'_>| -> DumpResult<_> {
                 crate::runtime::check_cancelled()?;
+                if let Some(stream) = &mut merged {
+                    return Ok(stream.next());
+                }
                 let Some(row) = rows.next()? else {
                     return Ok(None);
                 };
@@ -1314,4 +1419,52 @@ pub fn import_history(
         );
         Ok(pages.len())
     })
+}
+
+#[cfg(all(test, feature = "cli"))]
+#[test]
+fn parallel_history_merge_retains_gaps_duplicates_leap_seconds_and_invalid_dates() {
+    let path = std::env::temp_dir().join(format!(
+        "history-merge-{}.sqlite",
+        crate::runtime::unique_id()
+    ));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+        CREATE TABLE history_edit(user_id INTEGER, at TEXT, namespace INTEGER);
+        INSERT INTO history_edit(rowid,user_id,at,namespace) VALUES
+        (1,2,'2024-01-02 00:00:00.01',1),
+        (100,1,'2024-01-01 00:00:00',0),
+        (40000,2,'2024-01-01 23:59:60.9',0),
+        (70000,2,'invalid',0),
+        (100000,1,'2024-01-01 00:00:00',0); BEGIN;",
+    )
+    .unwrap();
+    assert!(parallel_history_edits(&db, 16, 3).unwrap().is_none());
+    assert!(parallel_history_edits(&db, 8000000, 1).unwrap().is_none());
+    let rows = parallel_history_edits(&db, 8000000, 3)
+        .unwrap()
+        .unwrap()
+        .collect::<Vec<_>>();
+    let date = parse_history_time("2024-01-01 00:00:00").unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, Some(date), 0),
+            (1, Some(date), 0),
+            (2, None, 0),
+            (
+                2,
+                Some(parse_history_time("2024-01-01 23:59:60.9").unwrap()),
+                0
+            ),
+            (
+                2,
+                Some(parse_history_time("2024-01-02 00:00:00.01").unwrap()),
+                1
+            )
+        ]
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }
