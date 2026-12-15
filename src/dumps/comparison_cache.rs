@@ -335,7 +335,21 @@ pub fn compare_files(
         } else {
             comparison_schema(&connection)?;
         }
-        connection.execute_batch("PRAGMA cache_size=-8192;PRAGMA temp_store=FILE")?;
+        // The ordered-pair joins revisit the same item and page B-trees.
+        // On larger hosts let SQLite retain those pages on demand. This is
+        // per connection and never changes the immutable cache identity.
+        let limit = crate::runtime::memory_ceiling()
+            .ok()
+            .and_then(|(_, limit)| limit);
+        let cache_kib = match limit {
+            Some(bytes) if bytes > crate::runtime::PIPELINE_MEMORY_MAX_BYTES => {
+                (bytes / 8 / 1024).min(16 * 1024 * 1024)
+            }
+            _ => 8192,
+        };
+        connection.execute_batch(&format!(
+            "PRAGMA cache_size=-{cache_kib};PRAGMA temp_store=FILE"
+        ))?;
         let transaction = connection.transaction()?;
         for language in dirty.union(&retired) {
             if retired.contains(language)
