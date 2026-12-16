@@ -508,6 +508,56 @@ fn large_sql_comparison_builds_complete_eligible_edges_from_verified_staging() {
 }
 
 #[test]
+fn streamed_sql_edges_keep_full_blocks_and_a_partial_tail() {
+    let w = Workspace::new(520);
+    let mut raw = w.read("raw.json");
+    raw["metadata"]["item_mapping"] = json!({"source":"page_props.wikibase_item","complete":true});
+    let source = raw["pages"][2]["page_id"].as_i64().unwrap();
+    let sql = w.db();
+    for i in 3..520 {
+        let title = raw["pages"][i]["title"].clone();
+        sql.execute(
+            "INSERT INTO links VALUES(?,?)",
+            params![source, title.as_str()],
+        )
+        .unwrap();
+        raw["pages"][2]["links"].as_array_mut().unwrap().push(title);
+    }
+    let path = w.0.join("raw.json");
+    fs::write(
+        &path,
+        format!(
+            "{{\"metadata\":{},\"pages\":{},\"redirects\":{},\"category_parents\":{}}}",
+            raw["metadata"], raw["pages"], raw["redirects"], raw["category_parents"]
+        ),
+    )
+    .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    comparison_schema(&db).unwrap();
+    stage_comparison_graph(
+        &path,
+        &mut db,
+        &AnalysisOptions {
+            rules: &json!({}),
+            work_dir: Some(&w.0),
+            history: None,
+            quality: None,
+            topics: None,
+            batch_size: 1,
+        },
+    )
+    .unwrap();
+    let actual = db
+        .prepare("SELECT target FROM edges WHERE language='vec' AND source=? ORDER BY target")
+        .unwrap()
+        .query_map([source], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(actual, (3..520).map(|i| i * 3 + 10).collect::<Vec<_>>());
+}
+
+#[test]
 fn streamed_sql_edges_roll_back_on_writer_failure_and_exclude_ambiguous_items() {
     let w = Workspace::new(50);
     let mut raw = w.read("raw.json");

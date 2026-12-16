@@ -113,10 +113,28 @@ pub fn stage_comparison_graph(
                         super::analysis::analyze_sql(raw, path, options, Some(send))
                     })
                 })?;
+                // Reuse a single language binding and stay below SQLite's
+                // historical 999-variable limit even for very large fanouts.
+                const BLOCK: usize = 256;
+                let values = (0..BLOCK)
+                    .map(|i| format!("(?1,?{},?{})", 2 * i + 2, 2 * i + 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut bulk =
+                    transaction.prepare(&format!("INSERT INTO edges VALUES {values}"))?;
                 let mut insert = transaction.prepare("INSERT INTO edges VALUES(?,?,?)")?;
                 for batch in receive {
                     crate::runtime::check_cancelled()?;
-                    for (target, source) in batch {
+                    let mut groups = batch.chunks_exact(BLOCK);
+                    for group in &mut groups {
+                        bulk.raw_bind_parameter(1, language)?;
+                        for (i, (target, source)) in group.iter().enumerate() {
+                            bulk.raw_bind_parameter(2 * i + 2, target)?;
+                            bulk.raw_bind_parameter(2 * i + 3, source)?;
+                        }
+                        bulk.raw_execute()?;
+                    }
+                    for (target, source) in groups.remainder() {
                         insert.execute(params![language, target, source])?;
                     }
                 }
