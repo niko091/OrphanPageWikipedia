@@ -421,6 +421,25 @@ pub fn analyze_imported_graph(
     output: &std::path::Path,
     options: &AnalysisOptions<'_>,
 ) -> DumpResult<serde_json::Value> {
+    Ok(analyze_sql(raw_path, output, options, None)?.0)
+}
+
+#[cfg(feature = "cli")]
+pub(super) struct SqlDegrees {
+    pub(super) ids: Vec<i64>,
+    pub(super) incoming: Vec<u64>,
+    pub(super) outgoing: Vec<u64>,
+}
+
+// During comparison retain the counts for a final check against the staged
+// observations. Resolve each link once, on the same verified SQL snapshot.
+#[cfg(feature = "cli")]
+pub(super) fn analyze_sql(
+    raw_path: &std::path::Path,
+    output: &std::path::Path,
+    options: &AnalysisOptions<'_>,
+    edges: Option<std::sync::mpsc::SyncSender<Vec<(i64, i64)>>>,
+) -> DumpResult<(serde_json::Value, SqlDegrees)> {
     crate::runtime::phase("analysis.sql", || {
         crate::runtime::check_cancelled()?;
         use serde_json::{json, Value};
@@ -428,7 +447,7 @@ pub fn analyze_imported_graph(
         if !(1..=512).contains(&options.batch_size) || !options.rules.is_object() {
             return Err("Regole o dimensione del blocco di analisi non valide".into());
         }
-        let imported = ImportedGraph::open(raw_path, options.work_dir, false)?;
+        let imported = ImportedGraph::open(raw_path, options.work_dir, edges.is_some())?;
         let supplements = [options.history, options.quality, options.topics]
             .into_iter()
             .flatten()
@@ -446,6 +465,7 @@ pub fn analyze_imported_graph(
         let native_rules = analysis_rules(rules)?;
         let mut ids = Vec::with_capacity(expected);
         let mut titles = Vec::with_capacity(expected);
+        let mut items = edges.as_ref().map(|_| Vec::with_capacity(expected));
         {
             let mut query = source.prepare("SELECT d.id,d.title,p.data FROM dump_page d LEFT JOIN pages p ON p.id=d.id WHERE d.ns=0 AND d.redirect=0 ORDER BY d.id")?;
             let mut rows = query.query([])?;
@@ -461,13 +481,17 @@ pub fn analyze_imported_graph(
                 }
                 ids.push(id);
                 titles.push(title);
+                if let Some(items) = &mut items {
+                    items.push(page["wikibase_item"].as_str().map(str::to_owned));
+                }
             }
         }
         if ids.len() != expected {
             return Err("Identità SQL incomplete".into());
         }
         let orphan_types = sql_orphan_types(&source)?;
-        let mut graph = crate::GraphAccumulator::new(titles, sql_redirects(&source)?, None)?;
+        let eligible = items.map(|items| crate::unique_items(&items).0.into_values().collect());
+        let mut graph = crate::GraphAccumulator::new(titles, sql_redirects(&source)?, eligible)?;
         let mut categories = crate::CategoryBatchClassifier::new(
             expected,
             sql_category_parents(&source)?.into_iter().collect(),
@@ -485,7 +509,18 @@ pub fn analyze_imported_graph(
                 labels.push(page.categories);
                 position += 1;
             }
-            graph.add_batch(targets)?;
+            if let Some(sender) = &edges {
+                let pairs = graph
+                    .add_batch_edges(targets)?
+                    .into_iter()
+                    .map(|(target, source)| (ids[target], ids[source]))
+                    .collect();
+                sender
+                    .send(pairs)
+                    .map_err(|_| "Scrittura degli archi interrotta")?;
+            } else {
+                graph.add_batch(targets)?;
+            }
             categories.add_support_batch(labels)?;
             Ok(())
         })?;
@@ -494,6 +529,7 @@ pub fn analyze_imported_graph(
         }
         let (incoming, outgoing, unresolved) = graph.finish()?;
         drop(graph);
+        drop(edges);
         let raw_checksum = file_sha256(raw_path)?;
         // An empty SQLite filename is a private disk-backed temporary database,
         // deleted by SQLite when the owned connection closes, including on errors.
@@ -688,6 +724,13 @@ pub fn analyze_imported_graph(
             }
         }
         spool.publish(output, &meta)?;
-        Ok(meta)
+        Ok((
+            meta,
+            SqlDegrees {
+                ids,
+                incoming,
+                outgoing,
+            },
+        ))
     })
 }

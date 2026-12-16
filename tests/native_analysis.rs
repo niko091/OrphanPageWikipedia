@@ -506,6 +506,74 @@ fn large_sql_comparison_builds_complete_eligible_edges_from_verified_staging() {
 }
 
 #[test]
+fn streamed_sql_edges_roll_back_on_writer_failure_and_exclude_ambiguous_items() {
+    let w = Workspace::new(50);
+    let mut raw = w.read("raw.json");
+    raw["metadata"]["item_mapping"] = json!({"source":"page_props.wikibase_item","complete":true});
+    for i in [0, 4] {
+        raw["pages"][i]["wikibase_item"] = json!("Q1");
+    }
+    w.db()
+        .execute_batch(
+            "UPDATE pages SET data=json_set(data,'$.wikibase_item','Q1') WHERE id IN (10,22)",
+        )
+        .unwrap();
+    let path = w.0.join("raw.json");
+    fs::write(
+        &path,
+        format!(
+            "{{\"metadata\":{},\"pages\":{},\"redirects\":{},\"category_parents\":{}}}",
+            raw["metadata"], raw["pages"], raw["redirects"], raw["category_parents"]
+        ),
+    )
+    .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    comparison_schema(&db).unwrap();
+    let options = AnalysisOptions {
+        rules: &json!({}),
+        work_dir: Some(&w.0),
+        history: None,
+        quality: None,
+        topics: None,
+        batch_size: 1,
+    };
+    db.execute_batch("CREATE TRIGGER stop_edges BEFORE INSERT ON edges WHEN NEW.source=46 BEGIN SELECT RAISE(ABORT,'edge failure'); END;").unwrap();
+    assert!(stage_comparison_graph(&path, &mut db, &options)
+        .unwrap_err()
+        .to_string()
+        .contains("edge failure"));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM edges", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER stop_edges").unwrap();
+    stage_comparison_graph(&path, &mut db, &options).unwrap();
+    assert_eq!(
+        db.query_row("SELECT incoming FROM pages WHERE id=13", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        13
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM edges WHERE target=13 AND source NOT IN (10,22)",
+            [],
+            |row| row.get::<_, usize>(0)
+        )
+        .unwrap(),
+        11
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM edges", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        11
+    );
+}
+
+#[test]
 fn refresh_retains_exact_graph_topics_and_reference_edges_with_bounded_new_measure_joins() {
     let w = Workspace::new(523);
     w.run(7, true).unwrap();

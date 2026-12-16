@@ -3,9 +3,8 @@ use super::analysis::source_excluded;
 use super::DumpResult;
 #[cfg(feature = "cli")]
 use super::{
-    analyze_imported_graph, analyze_memory_graph, export_directory, file_signature, first_metadata,
-    resolved_path, sql_redirects, stage_page_batches, visit_ordered_json, write_atomic,
-    AnalysisOptions, ImportedGraph,
+    analyze_memory_graph, export_directory, file_signature, first_metadata, resolved_path,
+    visit_ordered_json, write_atomic, AnalysisOptions,
 };
 
 #[cfg(feature = "cli")]
@@ -100,8 +99,29 @@ pub fn stage_comparison_graph(
         };
         let (prepared, _) = export_directory(&std::env::temp_dir())?;
         let canonical = prepared.path.join("analysis.json");
+        let transaction = connection.transaction()?;
+        let mut degrees = None;
         let graph = if bounded {
-            analyze_imported_graph(raw, &canonical, options)?;
+            // Backpressure keeps only a few edge batches in flight. If either
+            // side fails, the worker exits and all rows roll back together.
+            degrees = Some(std::thread::scope(|scope| -> DumpResult<_> {
+                let (send, receive) = std::sync::mpsc::sync_channel(2);
+                let tracing = crate::runtime::child_trace_settings();
+                let path = &canonical;
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    crate::runtime::with_tracing(tracing, || {
+                        super::analysis::analyze_sql(raw, path, options, Some(send))
+                    })
+                })?;
+                let mut insert = transaction.prepare("INSERT INTO edges VALUES(?,?,?)")?;
+                for batch in receive {
+                    crate::runtime::check_cancelled()?;
+                    for (target, source) in batch {
+                        insert.execute(params![language, target, source])?;
+                    }
+                }
+                Ok(worker.join().map_err(|_| "Analisi SQL interrotta")??.1)
+            })?);
             None
         } else {
             let graph = read(raw)?;
@@ -124,7 +144,6 @@ pub fn stage_comparison_graph(
             })?;
             Some(graph)
         };
-        let transaction = connection.transaction()?;
         let mut count = 0usize;
         let mut insert = transaction.prepare("INSERT INTO pages VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
         let mut metadata = None;
@@ -203,67 +222,45 @@ pub fn stage_comparison_graph(
         for item in ambiguous {
             transaction.execute("INSERT INTO ambiguous VALUES(?,?)", params![language, item])?;
         }
-        let imported = if bounded {
-            Some(ImportedGraph::open(raw, options.work_dir, true)?)
-        } else {
-            None
-        };
-        let redirects = if let Some(imported) = &imported {
-            sql_redirects(&imported.source)?
-        } else {
-            serde_json::from_value(
-                graph
-                    .as_ref()
-                    .ok_or("Grafo mancante")?
-                    .get("redirects")
-                    .cloned()
-                    .unwrap_or(json!({})),
-            )?
-        };
-        let mut accumulator = crate::GraphAccumulator::new(
-            records.into_iter().map(|r| r.1).collect(),
-            redirects,
-            Some(mapping.into_values().collect()),
-        )?;
-        let mut insert = transaction.prepare("INSERT INTO edges VALUES(?,?,?)")?;
-        let mut position = 0;
-        let mut add = |batch: Vec<(i64, Vec<String>)>| -> DumpResult<()> {
-            let mut links = Vec::with_capacity(batch.len());
-            for (id, targets) in batch {
-                if ids.get(position) != Some(&id) {
-                    return Err("Ordine del censimento cambiato".into());
-                }
-                position += 1;
-                links.push(targets);
+        let (incoming, outgoing) = if let Some(degrees) = degrees {
+            if degrees.ids != ids {
+                return Err("Ordine del censimento cambiato".into());
             }
-            for (target, source) in accumulator.add_batch_edges(links)? {
-                insert.execute(params![language, ids[target], ids[source]])?;
-            }
-            Ok(())
-        };
-        if let Some(imported) = &imported {
-            stage_page_batches(&imported.source, options.batch_size, true, |batch| {
-                add(batch.into_iter().map(|p| (p.id, p.links)).collect())
-            })?;
+            (degrees.incoming, degrees.outgoing)
         } else {
-            for batch in graph.as_ref().ok_or("Grafo mancante")?["pages"]
+            let graph = graph.as_ref().ok_or("Grafo mancante")?;
+            let redirects =
+                serde_json::from_value(graph.get("redirects").cloned().unwrap_or(json!({})))?;
+            let mut accumulator = crate::GraphAccumulator::new(
+                records.into_iter().map(|r| r.1).collect(),
+                redirects,
+                Some(mapping.into_values().collect()),
+            )?;
+            let mut insert = transaction.prepare("INSERT INTO edges VALUES(?,?,?)")?;
+            let mut position = 0;
+            for batch in graph["pages"]
                 .as_array()
                 .ok_or("Pagine mancanti")?
                 .chunks(options.batch_size)
             {
-                add(batch
-                    .iter()
-                    .map(|p| {
-                        Ok((
-                            p["page_id"].as_i64().ok_or("ID mancante")?,
-                            serde_json::from_value(p.get("links").cloned().unwrap_or(json!([])))?,
-                        ))
-                    })
-                    .collect::<DumpResult<Vec<_>>>()?)?;
+                let mut links = Vec::with_capacity(batch.len());
+                for page in batch {
+                    let id = page["page_id"].as_i64().ok_or("ID mancante")?;
+                    if ids.get(position) != Some(&id) {
+                        return Err("Ordine del censimento cambiato".into());
+                    }
+                    position += 1;
+                    links.push(serde_json::from_value(
+                        page.get("links").cloned().unwrap_or(json!([])),
+                    )?);
+                }
+                for (target, source) in accumulator.add_batch_edges(links)? {
+                    insert.execute(params![language, ids[target], ids[source]])?;
+                }
             }
-        }
-        drop(insert);
-        let (incoming, outgoing, _) = accumulator.finish()?;
+            let (incoming, outgoing, _) = accumulator.finish()?;
+            (incoming, outgoing)
+        };
         let mut query = transaction
             .prepare("SELECT id,incoming,outgoing FROM pages WHERE language=? ORDER BY position")?;
         let mut rows = query.query([language])?;
@@ -276,7 +273,7 @@ pub fn stage_comparison_graph(
                 return Err("Gradi del grafo incoerenti".into());
             }
         }
-        if position != count || file_signature(raw)? != signature {
+        if ids.len() != count || file_signature(raw)? != signature {
             return Err("Grafo incompleto o modificato".into());
         }
         drop(rows);
