@@ -133,6 +133,15 @@ impl ImportedGraph {
             &stage_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        // Category and redirect joins revisit large B-trees on the read-only
+        // snapshot. Let SQLite retain hot pages on demand, leaving room for
+        // the comparison writer, graph indices and filesystem cache.
+        if let Ok((_, Some(bytes))) = crate::runtime::memory_ceiling() {
+            if bytes > crate::runtime::PIPELINE_MEMORY_MAX_BYTES {
+                let kib = (bytes / 4 / 1024).min(24 * 1024 * 1024);
+                source.pragma_update(None, "cache_size", -(kib as i64))?;
+            }
+        }
         source.execute_batch("BEGIN")?;
         let imported = source
             .prepare("SELECT table_name,sha256 FROM imported")?
