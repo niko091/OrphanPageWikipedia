@@ -331,10 +331,12 @@ fn orphan_selection_excludes_special_targets_and_any_incoming_mainspace_link() {
         .execute_batch(
             "INSERT INTO dump_prop VALUES (10,'disambiguation'),(90006,'hiddencat');
          INSERT INTO dump_page VALUES (90006,14,0,'Soft_redirects');
-         INSERT INTO dump_target VALUES (90200,14,'Soft_redirects');
+         INSERT INTO dump_target VALUES (90200,14,'Soft_redirects'),(90201,0,'Given_names'),(90202,14,'Other');
          INSERT INTO dump_category VALUES
             (16,NULL,'Given_names'),(19,NULL,'Set_index_articles'),
-            (25,90200,NULL),(28,NULL,'Lists_of_lists');",
+            (25,90200,NULL),(28,NULL,'Lists_of_lists'),
+            (22,90201,NULL),(22,90202,'Given_names'),(25,90200,'Other'),
+            (28,99999,'Lists_of_lists');",
         )
         .unwrap();
     w.run(7, false).unwrap();

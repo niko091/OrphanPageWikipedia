@@ -91,12 +91,21 @@ pub(super) fn sql_orphan_types(
         .iter()
         .copied()
         .collect::<std::collections::HashMap<_, _>>();
-    let placeholders = vec!["?"; labels.len()].join(",");
+    // Scan target names once. Skip unrelated numeric category links before
+    // probing pages and targets, retaining the exact legacy title fallback.
+    let placeholders = (1..=labels.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
     let mut query = source.prepare(&format!(
         "SELECT c.source_id,lower(replace(coalesce(t.title,c.title),'_',' ')) AS label
-         FROM dump_category c LEFT JOIN dump_target t ON t.id=c.target_id
-         JOIN pages p ON p.id=c.source_id
-         WHERE (t.ns=14 OR c.title IS NOT NULL)
+         FROM dump_category c CROSS JOIN pages p ON p.id=c.source_id
+         LEFT JOIN dump_target t ON t.id=c.target_id
+         WHERE (c.title IS NOT NULL OR c.target_id IN (
+             SELECT id FROM dump_target WHERE ns=14
+             AND lower(replace(title,'_',' ')) IN ({placeholders})
+         ))
+           AND (t.ns=14 OR c.title IS NOT NULL)
            AND lower(replace(coalesce(t.title,c.title),'_',' ')) IN ({placeholders})"
     ))?;
     let mut rows = query.query(rusqlite::params_from_iter(labels.keys().copied()))?;
