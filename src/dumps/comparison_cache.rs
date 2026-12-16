@@ -443,6 +443,18 @@ pub fn compare_files(
         }
         transaction.commit()?;
         if !dirty.is_empty() || !retired.is_empty() {
+            // On a fresh large cache the full edge sort can spill to disk.
+            // Divide the cache budget among sorter threads before restoring
+            // the larger per-connection cache for the subsequent joins.
+            if current.is_none() && workers > 1 && cache_kib > 8192 {
+                let sort_workers = workers.min(8);
+                let sort_kib = cache_kib / (sort_workers as u64 + 1);
+                connection.execute_batch(&format!(
+                    "PRAGMA cache_size=-{sort_kib}; PRAGMA threads={sort_workers};
+                     {}; PRAGMA threads=0; PRAGMA cache_size=-{cache_kib}",
+                    super::comparison::EDGE_INDEX
+                ))?;
+            }
             if let Some(published) = options.published {
                 seed_comparison_pairs(&mut connection, published)?;
             }
@@ -481,9 +493,7 @@ pub fn seed_comparison_pairs(
         use rusqlite::{params, OptionalExtension};
         use serde_json::Value;
         use std::collections::{BTreeMap, BTreeSet, HashSet};
-        connection.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS edges_by_target ON edges(language,target,source)",
-        )?;
+        connection.execute_batch(super::comparison::EDGE_INDEX)?;
         let wikis = connection
             .prepare("SELECT language,metadata FROM wikis")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?

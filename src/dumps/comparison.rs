@@ -10,6 +10,10 @@ use super::{
 #[cfg(feature = "cli")]
 pub(super) const COMPARISON_RULE: &str = "cross_language_eligible_incoming_v2";
 
+#[cfg(feature = "cli")]
+pub(super) const EDGE_INDEX: &str =
+    "CREATE UNIQUE INDEX IF NOT EXISTS edges_by_target ON edges(language,target,source)";
+
 /// Create the same normalized on-disk comparison indices used by the frozen
 /// implementation. Complete ordered pairs include pairs with no evidence.
 #[cfg(feature = "cli")]
@@ -363,9 +367,7 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
         use rusqlite::{params, OptionalExtension};
         use serde_json::{json, Value};
         use std::collections::BTreeMap;
-        connection.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS edges_by_target ON edges(language,target,source)",
-        )?;
+        connection.execute_batch(EDGE_INDEX)?;
         let wikis = connection
             .prepare("SELECT language,metadata,page_count FROM wikis ORDER BY language")?
             .query_map([], |r| {
