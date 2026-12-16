@@ -156,33 +156,36 @@ impl IncrementalGraph {
     pub(super) fn add(
         &mut self,
         batch: Vec<Vec<String>>,
-        eligible: Option<&HashSet<usize>>,
+        eligible: Option<&[bool]>,
+        seen: &mut [bool],
     ) -> Result<Vec<(usize, usize)>, String> {
         if self.next_source + batch.len() > self.incoming.len() {
             return Err(String::from("Troppi blocchi di collegamenti"));
         }
         let mut edges = Vec::new();
+        let mut distinct = Vec::new();
         for targets in batch {
             #[cfg(feature = "cli")]
             crate::runtime::check_cancelled()?;
             let source = self.next_source;
             self.next_source += 1;
-            let mut distinct = HashSet::with_capacity(targets.len());
+            let eligible_targets = eligible.filter(|flags| flags[source]);
             for original in targets {
                 let destination = self.resolve(&original);
                 match destination {
-                    Some(target) if target != source => {
-                        distinct.insert(target);
+                    Some(target) if target != source && !seen[target] => {
+                        seen[target] = true;
+                        distinct.push(target);
                     }
                     Some(_) => {}
                     None => self.unresolved += 1,
                 }
             }
             self.outgoing[source] = distinct.len() as u64;
-            for target in distinct {
+            for target in distinct.drain(..) {
+                seen[target] = false;
                 self.incoming[target] += 1;
-                if eligible.is_some_and(|items| items.contains(&source) && items.contains(&target))
-                {
+                if eligible_targets.is_some_and(|flags| flags[target]) {
                     edges.push((target, source));
                 }
             }
@@ -194,7 +197,10 @@ impl IncrementalGraph {
 /// Bounded graph analysis; no Python runtime or synchronization required.
 pub struct GraphAccumulator {
     pub(super) inner: IncrementalGraph,
-    eligible: Option<HashSet<usize>>,
+    // Destinations are dense census positions. Reset only the positions
+    // visited by this source, without retaining any unmatched title.
+    seen: Vec<bool>,
+    eligible: Option<Vec<bool>>,
 }
 
 impl GraphAccumulator {
@@ -219,7 +225,14 @@ impl GraphAccumulator {
             return Err(String::from("duplicate titles"));
         }
         Ok(Self {
-            eligible: eligible_indices.map(|positions| positions.into_iter().collect()),
+            seen: vec![false; count],
+            eligible: eligible_indices.map(|positions| {
+                let mut flags = vec![false; count];
+                for index in positions {
+                    flags[index] = true;
+                }
+                flags
+            }),
             inner: IncrementalGraph {
                 index,
                 redirects,
@@ -233,14 +246,15 @@ impl GraphAccumulator {
     }
 
     pub fn add_batch(&mut self, batch: Vec<Vec<String>>) -> Result<(), String> {
-        self.inner.add(batch, None).map(|_| ())
+        self.inner.add(batch, None, &mut self.seen).map(|_| ())
     }
 
     pub fn add_batch_edges(
         &mut self,
         batch: Vec<Vec<String>>,
     ) -> Result<Vec<(usize, usize)>, String> {
-        self.inner.add(batch, self.eligible.as_ref())
+        self.inner
+            .add(batch, self.eligible.as_deref(), &mut self.seen)
     }
 
     pub fn finish(&self) -> Result<Counts, String> {
