@@ -934,6 +934,8 @@ pub(crate) fn scan_editorial_content(
     database: &str,
     release: &str,
     required: bool,
+    sources: &[i64],
+    prepare: impl Fn(&str) -> String + Sync,
     mut visit: impl FnMut(i64, i64, &str) -> DumpResult<()>,
 ) -> DumpResult<()> {
     if manifest["language"] != language
@@ -944,38 +946,98 @@ pub(crate) fn scan_editorial_content(
     {
         return Err("Manifest XML non valido per le menzioni locali".into());
     }
-    for record in manifest["files"]
+    let files = manifest["files"]
         .as_object()
         .filter(|files| !files.is_empty())
         .ok_or("Partizioni XML mancanti")?
         .values()
-    {
-        let path = std::path::Path::new(record["path"].as_str().ok_or("Percorso XML mancante")?);
-        // Explicit dashboard conversion can reuse any XML still present locally.
-        if !required && !path.try_exists()? {
-            continue;
+        .collect::<Vec<_>>();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16)
+        .min(files.len());
+    // Each partition is independently checked. Only candidate bodies cross
+    // the bounded channel, and the caller retains sole access to SQLite.
+    let pending = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(workers);
+        let mut readers = Vec::new();
+        let (pending, files, prepare) = (&pending, &files, &prepare);
+        for _ in 0..workers {
+            let send = send.clone();
+            let tracing = crate::runtime::child_trace_settings();
+            readers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                crate::runtime::with_tracing(tracing, || -> DumpResult<()> {
+                    loop {
+                        let index = pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(record) = files.get(index) else {
+                            return Ok(());
+                        };
+                        scan_editorial_partition(
+                            record,
+                            database,
+                            required,
+                            |id, revision, text| {
+                                if let Ok(position) = sources.binary_search(&id) {
+                                    send.send((index, position, revision, prepare(text)))
+                                        .map_err(|_| "Verifica delle menzioni interrotta")?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                })
+            })?);
         }
-        let signature = file_signature(path)?;
-        let digest = record["sha256_publisher"]
-            .as_str()
-            .ok_or("Checksum XML mancante")?;
-        if record["sha256_local"] != digest
-            || Some(signature.0) != record["bytes"].as_u64()
-            || super::file_sha256(path)? != digest
-        {
-            return Err("Partizione XML modificata prima della verifica delle menzioni".into());
-        }
-        scan_content(path, database, |page, _| {
-            if page.namespace == 0 && !page.redirect {
-                if let Some(text) = page.text {
-                    visit(page.id, page.revision, &text)?;
-                }
+        drop(send);
+        // Keep the original last-write-wins semantics for repeated page IDs
+        // even when a later partition finishes first.
+        let mut latest = vec![0; sources.len()];
+        for (index, position, revision, body) in receive {
+            if index >= latest[position] {
+                visit(sources[position], revision, &body)?;
+                latest[position] = index;
             }
-            Ok(())
-        })?;
-        if file_signature(path)? != signature {
-            return Err("Partizione XML modificata durante la lettura".into());
         }
+        for reader in readers {
+            reader.join().map_err(|_| "Lettura XML interrotta")??;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "cli")]
+fn scan_editorial_partition(
+    record: &serde_json::Value,
+    database: &str,
+    required: bool,
+    mut visit: impl FnMut(i64, i64, &str) -> DumpResult<()>,
+) -> DumpResult<()> {
+    let path = std::path::Path::new(record["path"].as_str().ok_or("Percorso XML mancante")?);
+    // Explicit dashboard conversion can reuse any XML still present locally.
+    if !required && !path.try_exists()? {
+        return Ok(());
+    }
+    let signature = file_signature(path)?;
+    let digest = record["sha256_publisher"]
+        .as_str()
+        .ok_or("Checksum XML mancante")?;
+    if record["sha256_local"] != digest
+        || Some(signature.0) != record["bytes"].as_u64()
+        || super::file_sha256(path)? != digest
+    {
+        return Err("Partizione XML modificata prima della verifica delle menzioni".into());
+    }
+    scan_content(path, database, |page, _| {
+        if page.namespace == 0 && !page.redirect {
+            if let Some(text) = page.text {
+                visit(page.id, page.revision, &text)?;
+            }
+        }
+        Ok(())
+    })?;
+    if file_signature(path)? != signature {
+        return Err("Partizione XML modificata durante la lettura".into());
     }
     Ok(())
 }

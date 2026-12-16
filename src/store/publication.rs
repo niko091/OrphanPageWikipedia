@@ -874,6 +874,10 @@ fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> D
     let syntax = regex::Regex::new(
         r#"(?is)<!--.*?(?:-->|$)|https?://[^\s<>{}\[\]]+|\{\{|\}\}|\[\[|\]\]|\[|\]|</?[a-z](?:[^>'"]|"[^"]*"|'[^']*')*>|\{\||\|\}"#,
     )?;
+    let sources = db
+        .prepare("SELECT DISTINCT source FROM support WHERE language=? ORDER BY source")?
+        .query_map([language], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     dumps::scan_editorial_content(
         &serde_json::from_str(&manifest)?,
         language,
@@ -882,12 +886,13 @@ fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> D
             .as_str()
             .ok_or("Release XML mancante")?,
         required,
-        |source, revision, text| {
+        &sources,
+        |text| editorial_body(text, &syntax),
+        |source, revision, body| {
             let mut rows = targets.query(params![language, source])?;
             let Some(mut row) = rows.next()? else {
                 return Ok(());
             };
-            let body = editorial_body(text, &syntax);
             loop {
                 let target: i64 = row.get(0)?;
                 let title: String = row.get(1)?;

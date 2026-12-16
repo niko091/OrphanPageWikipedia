@@ -576,6 +576,51 @@ fn publication_retry_rejects_changed_export_bytes_before_reusing_the_ready_check
 }
 
 #[test]
+fn mention_replay_filters_sources_preserves_partition_precedence_and_checks_every_file() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let mut manifest = json!({"language":"vec","database":"vecwiki","complete":true,
+        "source":"mediawiki_content_current","content_release":"2026-10-01","files":{}});
+    for (name, id, revision) in [("a", 2, 40), ("b", 2, 41), ("c", 7, 42)] {
+        let path = f.root.join(name);
+        let mut archive = bzip2::write::BzEncoder::new(
+            std::fs::File::create(&path).unwrap(),
+            bzip2::Compression::fast(),
+        );
+        write!(archive, "<mediawiki><siteinfo><dbname>vecwiki</dbname></siteinfo><page><id>{id}</id><ns>0</ns><revision><id>{revision}</id><text>{name}</text></revision></page></mediawiki>").unwrap();
+        let size = archive.finish().unwrap().metadata().unwrap().len();
+        let digest = dumps::file_sha256(&path).unwrap();
+        manifest["files"][name] = json!({"path":path,"bytes":size,
+            "sha256_local":digest,"sha256_publisher":digest});
+    }
+    let scan = |manifest: &Value| {
+        let mut last = None;
+        dumps::scan_editorial_content(
+            manifest,
+            "vec",
+            "vecwiki",
+            "2026-10-01",
+            true,
+            &[2],
+            |text| text.to_uppercase(),
+            |id, revision, body| {
+                assert_eq!(id, 2);
+                last = Some((revision, body.to_owned()));
+                Ok(())
+            },
+        )
+        .map(|_| last)
+    };
+    assert_eq!(scan(&manifest).unwrap(), Some((41, "B".to_owned())));
+    // The third partition has no eligible sources but must still be verified.
+    manifest["files"]["c"]["sha256_publisher"] = json!("invalid");
+    assert!(scan(&manifest)
+        .unwrap_err()
+        .to_string()
+        .contains("Partizione XML"));
+}
+
+#[test]
 fn offline_conversion_uses_only_available_verified_xml_and_preserves_the_previous_database() {
     let mut f = Fixture::new();
     f.options.selected.push(("lmo".into(), "lmowiki".into()));
