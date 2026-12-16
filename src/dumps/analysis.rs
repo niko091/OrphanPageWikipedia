@@ -476,7 +476,13 @@ pub(super) fn analyze_sql(
         let mut titles = Vec::with_capacity(expected);
         let mut items = edges.as_ref().map(|_| Vec::with_capacity(expected));
         {
-            let mut query = source.prepare("SELECT d.id,d.title,p.data FROM dump_page d LEFT JOIN pages p ON p.id=d.id WHERE d.ns=0 AND d.redirect=0 ORDER BY d.id")?;
+            // Visit the census in INTEGER PRIMARY KEY order. Using the
+            // namespace/title index scatters both lookups and sorts all rows.
+            let mut query = source.prepare(
+                "SELECT d.id,d.title,p.data FROM dump_page d NOT INDEXED
+                 LEFT JOIN pages p ON p.id=d.id
+                 WHERE d.ns=0 AND d.redirect=0 ORDER BY d.id",
+            )?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let id = row.get::<_, i64>(0)?;
