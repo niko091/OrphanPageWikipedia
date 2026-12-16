@@ -103,12 +103,141 @@ struct CachedAncestors {
     used: u64,
 }
 
+// Within a cycle all categories reach each other, so none can be strictly
+// broader than another. Collapse cycles once for large hierarchies instead
+// of repeatedly materializing the same transitive closures for every page.
+struct CategoryHierarchy {
+    component: HashMap<String, usize>,
+    parents: Vec<Vec<usize>>,
+    height: Vec<usize>,
+}
+
+impl CategoryHierarchy {
+    fn new(input: HashMap<String, Vec<String>>) -> Result<Self, String> {
+        let mut names = HashMap::with_capacity(input.len());
+        let mut parents: Vec<Vec<usize>> = Vec::with_capacity(input.len());
+        for (name, links) in input {
+            let mut intern = |key| {
+                *names.entry(key).or_insert_with(|| {
+                    parents.push(Vec::new());
+                    parents.len() - 1
+                })
+            };
+            let id = intern(name);
+            let links = links.into_iter().map(intern).collect();
+            parents[id] = links;
+        }
+        let n = parents.len();
+        let mut children = vec![Vec::new(); n];
+        for (child, links) in parents.iter().enumerate() {
+            for &parent in links {
+                children[parent].push(child);
+            }
+        }
+
+        // Iterative Kosaraju traversal: finish in the reverse graph, then
+        // enumerate components from roots to leaves in the original graph.
+        let mut seen = vec![false; n];
+        let mut order = Vec::with_capacity(n);
+        let mut stack = Vec::new();
+        for start in 0..n {
+            if seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            stack.push((start, 0));
+            while let Some((id, next)) = stack.pop() {
+                if let Some(&child) = children[id].get(next) {
+                    stack.push((id, next + 1));
+                    if !seen[child] {
+                        seen[child] = true;
+                        stack.push((child, 0));
+                    }
+                } else {
+                    order.push(id);
+                }
+            }
+        }
+        drop(children);
+        let mut assigned = vec![usize::MAX; n];
+        let mut dag = Vec::new();
+        let mut height = Vec::new();
+        let mut pending = Vec::new();
+        for start in order.into_iter().rev() {
+            #[cfg(feature = "cli")]
+            crate::runtime::check_cancelled()?;
+            if assigned[start] != usize::MAX {
+                continue;
+            }
+            let component = dag.len();
+            assigned[start] = component;
+            pending.push(start);
+            let mut links = Vec::new();
+            while let Some(id) = pending.pop() {
+                for &parent in &parents[id] {
+                    if assigned[parent] == usize::MAX {
+                        assigned[parent] = component;
+                        pending.push(parent);
+                    } else if assigned[parent] != component {
+                        links.push(assigned[parent]);
+                    }
+                }
+            }
+            links.sort_unstable();
+            links.dedup();
+            height.push(links.iter().map(|&id| height[id] + 1).max().unwrap_or(0));
+            dag.push(links);
+        }
+        for id in names.values_mut() {
+            *id = assigned[*id];
+        }
+        Ok(Self {
+            component: names,
+            parents: dag,
+            height,
+        })
+    }
+
+    fn broader<'a>(&self, candidates: &HashSet<&'a str>) -> HashSet<&'a str> {
+        let ids = candidates
+            .iter()
+            .filter_map(|&name| self.component.get(name).map(|&id| (name, id)))
+            .collect::<Vec<_>>();
+        let mut broader = HashSet::new();
+        let Some(minimum) = ids.iter().map(|&(_, id)| self.height[id]).min() else {
+            return broader;
+        };
+        // Start one edge above each candidate. Every visited component is
+        // strictly broader than at least one candidate. Heights decrease along
+        // every edge, so ancestors below the minimum cannot match this page.
+        let mut pending = Vec::new();
+        for &(_, id) in &ids {
+            if self.height[id] > minimum {
+                pending.extend_from_slice(&self.parents[id]);
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if self.height[id] >= minimum && visited.insert(id) && self.height[id] > minimum {
+                pending.extend_from_slice(&self.parents[id]);
+            }
+        }
+        for (name, id) in ids {
+            if visited.contains(&id) {
+                broader.insert(name);
+            }
+        }
+        broader
+    }
+}
+
 /// Preserve census-wide support counts while classifying bounded page batches.
 pub struct CategoryBatchClassifier {
     total: usize,
     support_sources: usize,
     frequencies: HashMap<String, u64>,
     parents: HashMap<String, Vec<String>>,
+    hierarchy: Option<CategoryHierarchy>,
     ancestors: HashMap<String, CachedAncestors>,
     ancestor_cache_bytes: usize,
     ancestor_cache_clock: u64,
@@ -141,7 +270,13 @@ impl CategoryBatchClassifier {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
+        let (parents, hierarchy) = if parents.len() >= 4096 {
+            (HashMap::new(), Some(CategoryHierarchy::new(parents)?))
+        } else {
+            (parents, None)
+        };
         Ok(Self {
+            hierarchy,
             total,
             support_sources: 0,
             frequencies: HashMap::new(),
@@ -272,24 +407,30 @@ impl CategoryBatchClassifier {
                             .any(|pattern| pattern.is_match(category))
                 })
                 .collect::<HashSet<_>>();
-            let mut ancestors = HashMap::new();
-            if candidates.len() > 1 {
+            let broader = if candidates.len() < 2 {
+                HashSet::new()
+            } else if let Some(hierarchy) = &self.hierarchy {
+                hierarchy.broader(&candidates)
+            } else {
+                let mut ancestors = HashMap::new();
                 for category in &candidates {
                     ancestors.insert(*category, self.candidate_ancestors(category, &candidates)?);
                 }
-            }
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|category| {
+                        candidates.iter().any(|other| {
+                            category != other
+                                && ancestors[*other].contains(*category)
+                                && !ancestors[*category].contains(*other)
+                        })
+                    })
+                    .collect()
+            };
             let mut ranked = Vec::new();
             for category in &candidates {
-                let broader = candidates.iter().any(|other| {
-                    category != other
-                        && ancestors
-                            .get(*other)
-                            .is_some_and(|ancestors| ancestors.contains(*category))
-                        && !ancestors
-                            .get(*category)
-                            .is_some_and(|ancestors| ancestors.contains(*other))
-                });
-                if !broader {
+                if !broader.contains(*category) {
                     let support = self.frequencies.get(*category).copied().unwrap_or_default();
                     let score = ((self.total as f64 + 1.0) / (support as f64 + 1.0)).ln()
                         * (support as f64 / self.min_support).min(1.0);

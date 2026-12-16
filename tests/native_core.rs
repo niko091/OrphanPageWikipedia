@@ -219,3 +219,64 @@ fn all_topic_labels_are_required_and_half_is_a_known_negative() {
     labels[0] = labels[1].clone();
     assert!(threshold_topics(taxonomy, vec![labels], vec![probabilities]).is_err());
 }
+
+#[test]
+fn indexed_hierarchy_preserves_strict_ancestry_across_cycles_and_batches() {
+    // All candidate subsets exercise shared roots, a cycle reached through
+    // an excluded category, a self-loop, duplicate links and an unknown node.
+    let mut parents: HashMap<String, Vec<String>> = [
+        ("Leaf", strings(&["Excluded", "Other", "Other"])),
+        ("Excluded", strings(&["A"])),
+        ("A", strings(&["B"])),
+        ("B", strings(&["A", "Root"])),
+        ("Other", strings(&["Root"])),
+        ("Independent", strings(&["Independent"])),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+    let names = [
+        "Leaf",
+        "Excluded",
+        "A",
+        "B",
+        "Root",
+        "Other",
+        "Independent",
+        "Unknown",
+    ];
+    let pages = (0..256)
+        .map(|mask| {
+            let categories = names
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, name)| name.to_string())
+                .collect::<Vec<_>>();
+            (mask, categories)
+        })
+        .collect::<Vec<_>>();
+    let rules = (
+        vec![],
+        HashSet::from(["Excluded".into()]),
+        HashMap::from([("A".into(), 1.0)]),
+        HashMap::from([("255".into(), "Root".into())]),
+        5.0,
+    );
+    let expected = classify_categories(&pages, &parents, rules.clone()).unwrap();
+    // Force the large hierarchy path without changing candidate ancestry.
+    for i in 0..5000 {
+        parents.insert(format!("Depth {i}"), vec![format!("Depth {}", i + 1)]);
+    }
+    let mut classifier = CategoryBatchClassifier::new(pages.len(), parents, rules).unwrap();
+    classifier
+        .add_support_batch(pages.iter().map(|(_, names)| names.clone()).collect())
+        .unwrap();
+    for size in [1, 37, 512] {
+        let mut actual = Vec::new();
+        for batch in pages.chunks(size) {
+            actual.extend(classifier.classify_batch(batch.to_vec()).unwrap());
+        }
+        assert_eq!(actual, expected);
+    }
+}
