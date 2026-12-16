@@ -446,71 +446,75 @@ pub(super) struct ContentManifest {
 }
 
 #[cfg(feature = "cli")]
-pub(super) fn flush_quality(
-    connection: &rusqlite::Connection,
-    batch: &mut Vec<(ContentPage, std::collections::HashMap<i32, String>)>,
+type QualityRow = (i64, i64, Option<[u64; 6]>);
+
+#[cfg(feature = "cli")]
+fn extract_quality_part(
+    path: &std::path::Path,
+    database: &str,
     language: &str,
     spec: &serde_json::Value,
-    name: &str,
-    extractor: &mut Option<(std::collections::HashMap<i32, String>, QualityExtractor)>,
+    census: &[i64],
+    output: std::sync::mpsc::SyncSender<Vec<QualityRow>>,
 ) -> DumpResult<()> {
-    crate::runtime::phase("quality.features", || {
-        crate::runtime::check_cancelled()?;
-        use rusqlite::params;
-        if batch.is_empty() {
-            return Ok(());
+    // Decompress ahead of the regex pass, with a separate namespace cache for
+    // each archive. Only compact feature counts can queue behind the writer.
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let tracing = crate::runtime::child_trace_settings();
+        let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+            crate::runtime::with_tracing(tracing, || -> DumpResult<()> {
+                let mut batch = Vec::new();
+                let mut bytes = 0;
+                scan_content(path, database, |page, namespaces| {
+                    if page.namespace == 0
+                        && !page.redirect
+                        && census.binary_search(&page.id).is_ok()
+                    {
+                        bytes += page.text.as_ref().map_or(0, String::len);
+                        batch.push((page, namespaces.clone()));
+                        if batch.len() == 512 || bytes >= 8 * 1024 * 1024 {
+                            send.send(std::mem::take(&mut batch))
+                                .map_err(|_| "Estrazione XML interrotta")?;
+                            bytes = 0;
+                        }
+                    }
+                    Ok(())
+                })?;
+                if !batch.is_empty() {
+                    send.send(batch).map_err(|_| "Estrazione XML interrotta")?;
+                }
+                Ok(())
+            })
+        })?;
+        let mut extractor = None;
+        for batch in receive {
+            let rows = crate::runtime::phase("quality.features", || -> DumpResult<_> {
+                crate::runtime::check_cancelled()?;
+                let mut rows = Vec::with_capacity(batch.len());
+                for (page, namespaces) in batch {
+                    if extractor.as_ref().map(|(previous, _)| previous) != Some(&namespaces) {
+                        let model = QualityExtractor::new(language, spec, &namespaces)?;
+                        extractor = Some((namespaces, model));
+                    }
+                    let model = &extractor
+                        .as_ref()
+                        .ok_or("Namespace qualità non disponibili")?
+                        .1;
+                    let features = page
+                        .text
+                        .as_deref()
+                        .map(|text| model.features(text))
+                        .transpose()?;
+                    rows.push((page.id, page.revision, features));
+                }
+                Ok(rows)
+            })?;
+            output
+                .send(rows)
+                .map_err(|_| "Scrittura qualità interrotta")?;
         }
-        let marks = vec!["?"; batch.len()].join(",");
-        let selected = connection
-            .prepare(&format!(
-                "SELECT id FROM quality_census WHERE id IN ({marks})"
-            ))?
-            .query_map(
-                rusqlite::params_from_iter(batch.iter().map(|(page, _)| page.id)),
-                |row| row.get::<_, i64>(0),
-            )?
-            .collect::<Result<std::collections::HashSet<_>, _>>()?;
-        connection.execute_batch("BEGIN")?;
-        let mut query =
-            connection.prepare_cached("INSERT INTO quality_pages VALUES(?,?,?,?,?,?,?,?,?,?)")?;
-        for (page, namespaces) in batch.drain(..) {
-            if !selected.contains(&page.id) {
-                continue;
-            }
-            if extractor.as_ref().map(|(previous, _)| previous) != Some(&namespaces) {
-                *extractor = Some((
-                    namespaces.clone(),
-                    QualityExtractor::new(language, spec, &namespaces)?,
-                ));
-            }
-            let extractor = extractor
-                .as_ref()
-                .map(|(_, extractor)| extractor)
-                .ok_or("Namespace qualità non disponibili")?;
-            let features = page
-                .text
-                .as_deref()
-                .map(|text| extractor.features(text))
-                .transpose()?;
-            let encoded = features
-                .map(|features| python_json(&serde_json::json!(features)))
-                .transpose()?;
-            let x = crate::dashboard::quality_transform(features.unwrap_or([0; 6]));
-            query.execute(params![
-                page.id,
-                page.revision,
-                name,
-                encoded,
-                x[0],
-                x[1],
-                x[2],
-                x[3],
-                x[4],
-                x[5]
-            ])?;
-        }
-        connection.execute_batch("COMMIT")?;
-        Ok(())
+        reader.join().map_err(|_| "Lettore XML interrotto")?
     })
 }
 
@@ -651,96 +655,136 @@ pub fn infer_quality(
         if census == 0 {
             return Err("Censimento qualità vuoto".into());
         }
-        for (name, record) in &manifest.files {
-            let path =
-                std::path::Path::new(record["path"].as_str().ok_or("Percorso XML mancante")?);
-            let digest = record["sha256_local"]
-                .as_str()
-                .ok_or("Checksum XML mancante")?;
-            if record["sha256_local"] != record["sha256_publisher"] {
-                return Err("Checksum contenuto XML errato".into());
-            }
-            let previous = db
-                .query_row(
-                    "SELECT digest,size,mtime_ns FROM quality_parts WHERE name=?",
-                    [name],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, u64>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            if downloads.is_some()
-                && !path.exists()
-                && previous.as_ref().is_some_and(|(hash, size, _)| {
-                    hash == digest && Some(*size) == record["bytes"].as_u64()
-                })
-            {
-                eprintln!("REUSE XML {name}: verified checkpoint, archive consumed");
-                continue;
-            }
-            let signature = file_signature(path)?;
-            if Some(signature.0) != record["bytes"].as_u64() {
-                return Err("Checksum contenuto XML errato".into());
-            }
-            if previous == Some((digest.to_owned(), signature.0, signature.1)) {
-                eprintln!("REUSE XML {name}: verified checkpoint");
-                if let Some(root) = &downloads {
-                    super::remove_consumed_download(root, record)?;
-                }
-                continue;
-            }
-            if hash(path)? != digest {
-                return Err("Checksum contenuto XML errato".into());
-            }
-            db.execute("DELETE FROM quality_pages WHERE file=?", [name])?;
-            // Keep decompression and XML parsing busy while the previous batch
-            // is measured and committed. Only the consumer touches SQLite.
+        // A sorted immutable census costs eight bytes per page, shared by
+        // all readers. A single writer commits partitions in manifest order.
+        let ids = db
+            .prepare("SELECT id FROM quality_census ORDER BY id")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let existing = db
+            .prepare("SELECT DISTINCT file FROM quality_pages")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16);
+        let (database, spec, ids) = (&database, &spec, &ids);
+        let consume = downloads.is_some();
+        // Keep enough counts in flight to absorb differences in partition size
+        // on large workers, without reserving any per-page text buffers.
+        let queue = match crate::runtime::memory_ceiling() {
+            Ok((_, Some(bytes))) if bytes >= 32 << 30 => 2048,
+            _ => 128,
+        };
+        eprintln!(
+            "Quality XML: up to {} concurrent partitions",
+            workers.min(manifest.files.len())
+        );
+        for group in manifest.files.chunks(workers) {
             std::thread::scope(|scope| -> DumpResult<()> {
-                let (send, receive) = std::sync::mpsc::sync_channel(1);
-                let tracing = crate::runtime::child_trace_settings();
-                let database = &database;
-                let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    crate::runtime::with_tracing(tracing, || -> DumpResult<()> {
-                        let mut batch = Vec::new();
-                        let mut bytes = 0;
-                        scan_content(path, database, |page, namespaces| {
-                            if page.namespace == 0 && !page.redirect {
-                                bytes += page.text.as_ref().map_or(0, String::len);
-                                batch.push((page, namespaces.clone()));
-                                if batch.len() == 512 || bytes >= 8 * 1024 * 1024 {
-                                    send.send(std::mem::take(&mut batch))
-                                        .map_err(|_| "Estrazione XML interrotta")?;
-                                    bytes = 0;
+                let mut pending = Vec::new();
+                for (name, record) in group {
+                    let previous = db
+                        .query_row(
+                            "SELECT digest,size,mtime_ns FROM quality_parts WHERE name=?",
+                            [name],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, u64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    let (send, receive) = std::sync::mpsc::sync_channel(queue);
+                    let tracing = crate::runtime::child_trace_settings();
+                    let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        crate::runtime::with_tracing(
+                            tracing,
+                            || -> DumpResult<Option<(u64, i64)>> {
+                                let path = std::path::Path::new(
+                                    record["path"].as_str().ok_or("Percorso XML mancante")?,
+                                );
+                                let digest = record["sha256_local"]
+                                    .as_str()
+                                    .ok_or("Checksum XML mancante")?;
+                                if record["sha256_local"] != record["sha256_publisher"] {
+                                    return Err("Checksum contenuto XML errato".into());
                                 }
-                            }
-                            Ok(())
-                        })?;
-                        if !batch.is_empty() {
-                            send.send(batch).map_err(|_| "Estrazione XML interrotta")?;
-                        }
-                        Ok(())
-                    })
-                })?;
-                let mut extractor = None;
-                for mut batch in receive {
-                    flush_quality(&db, &mut batch, language, &spec, name, &mut extractor)?;
+                                if consume
+                                    && !path.exists()
+                                    && previous.as_ref().is_some_and(|(hash, size, _)| {
+                                        hash == digest && Some(*size) == record["bytes"].as_u64()
+                                    })
+                                {
+                                    return Ok(None);
+                                }
+                                let signature = file_signature(path)?;
+                                if Some(signature.0) != record["bytes"].as_u64() {
+                                    return Err("Checksum contenuto XML errato".into());
+                                }
+                                if previous == Some((digest.to_owned(), signature.0, signature.1)) {
+                                    return Ok(None);
+                                }
+                                if hash(path)? != digest {
+                                    return Err("Checksum contenuto XML errato".into());
+                                }
+                                // The initial empty batch also identifies a new empty partition.
+                                send.send(Vec::new())
+                                    .map_err(|_| "Scrittura qualità interrotta")?;
+                                extract_quality_part(path, database, language, spec, ids, send)?;
+                                if file_signature(path)? != signature {
+                                    return Err(
+                                        "Contenuto XML modificato durante elaborazione".into()
+                                    );
+                                }
+                                Ok(Some(signature))
+                            },
+                        )
+                    })?;
+                    pending.push((name, record, receive, handle));
                 }
-                reader.join().map_err(|_| "Lettore XML interrotto")?
+                for (name, record, receive, handle) in pending {
+                    let mut receive = receive.into_iter().peekable();
+                    let replacing = receive.peek().is_some();
+                    let transaction = db.unchecked_transaction()?;
+                    // Also recover batches left by pre-transaction versions.
+                    if replacing && existing.contains(name) {
+                        transaction.execute("DELETE FROM quality_pages WHERE file=?", [name])?;
+                    }
+                    let mut insert = transaction
+                        .prepare("INSERT INTO quality_pages VALUES(?,?,?,?,?,?,?,?,?,?)")?;
+                    for batch in receive {
+                        crate::runtime::check_cancelled()?;
+                        for (id, revision, features) in batch {
+                            let encoded = features.map(|f| python_json(&json!(f))).transpose()?;
+                            let x = crate::dashboard::quality_transform(features.unwrap_or([0; 6]));
+                            insert.execute(params![
+                                id, revision, name, encoded, x[0], x[1], x[2], x[3], x[4], x[5]
+                            ])?;
+                        }
+                    }
+                    drop(insert);
+                    if let Some((size, modified)) =
+                        handle.join().map_err(|_| "Estrazione XML interrotta")??
+                    {
+                        transaction.execute(
+                            "INSERT OR REPLACE INTO quality_parts VALUES(?,?,?,?)",
+                            params![name, record["sha256_local"].as_str(), size, modified],
+                        )?;
+                        transaction.commit()?;
+                        eprintln!("DONE XML {name}: verified checkpoint");
+                    } else {
+                        transaction.rollback()?;
+                        eprintln!("REUSE XML {name}: verified checkpoint");
+                    }
+                    if let Some(root) = &downloads {
+                        super::remove_consumed_download(root, record)?;
+                    }
+                }
+                Ok(())
             })?;
-            if file_signature(path)? != signature {
-                return Err("Contenuto XML modificato durante elaborazione".into());
-            }
-            db.execute(
-                "INSERT OR REPLACE INTO quality_parts VALUES(?,?,?,?)",
-                params![name, digest, signature.0, signature.1],
-            )?;
-            if let Some(root) = &downloads {
-                super::remove_consumed_download(root, record)?;
-            }
         }
         let n = db.query_row(
             "SELECT COUNT(*) FROM quality_pages WHERE features IS NOT NULL",

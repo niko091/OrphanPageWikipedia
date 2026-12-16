@@ -347,6 +347,36 @@ mod content {
     }
 
     #[test]
+    fn failed_parallel_partition_rolls_back_rows_and_preserves_manifest_order() {
+        let w = Workspace::new();
+        w.fixtures();
+        let approved = w.import().unwrap();
+        let db = w.db();
+        db.execute_batch(
+            "DELETE FROM quality_parts; DELETE FROM quality_pages;
+             CREATE TRIGGER reject_late_page BEFORE INSERT ON quality_pages
+             WHEN NEW.id=1101 BEGIN SELECT RAISE(ABORT,'late page'); END;",
+        )
+        .unwrap();
+        assert!(w.import().unwrap_err().contains("late page"));
+        assert_eq!(
+            db.query_row("SELECT group_concat(name) FROM quality_parts", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "a.xml.bz2"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM quality_pages", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        db.execute_batch("DROP TRIGGER reject_late_page;").unwrap();
+        assert_eq!(w.import().unwrap(), approved);
+    }
+
+    #[test]
     fn invalid_xml_and_wrong_wiki_cannot_replace_an_approved_export() {
         for body in ["<mediawiki><siteinfo><dbname>lmowiki</dbname></siteinfo></mediawiki>".to_owned(),
             "<mediawiki><siteinfo><dbname>vecwiki</dbname></siteinfo><page>".into(),
