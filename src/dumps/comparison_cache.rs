@@ -244,12 +244,44 @@ pub fn compare_files(
         };
         let mut inputs = BTreeMap::new();
         let mut signatures = BTreeMap::new();
-        for path in paths {
-            let (language, input) =
-                comparison_source(path, options.rules, &supplied, &mut signatures)?;
-            if !allowed(&language) || inputs.insert(language, input).is_some() {
-                return Err("Lingua non configurata o raccolta duplicata".into());
-            }
+        // Hash independent editions concurrently. Keep cache access on
+        // this thread and merge in request order, including validation errors.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16);
+        for group in paths.chunks(workers) {
+            std::thread::scope(|scope| -> DumpResult<()> {
+                let mut handles = Vec::with_capacity(group.len());
+                for path in group {
+                    let tracing = crate::runtime::child_trace_settings();
+                    let supplied = &supplied;
+                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        crate::runtime::with_tracing(tracing, || -> DumpResult<_> {
+                            let mut files = BTreeMap::new();
+                            let source =
+                                comparison_source(path, options.rules, supplied, &mut files)?;
+                            Ok((source, files))
+                        })
+                    })?);
+                }
+                for handle in handles {
+                    let ((language, input), files) = handle
+                        .join()
+                        .map_err(|_| "Verifica delle sorgenti interrotta")??;
+                    if !allowed(&language) || inputs.insert(language, input).is_some() {
+                        return Err("Lingua non configurata o raccolta duplicata".into());
+                    }
+                    for (path, signature) in files {
+                        if signatures
+                            .insert(path, signature)
+                            .is_some_and(|previous| previous != signature)
+                        {
+                            return Err("Input modificato durante la verifica del confronto".into());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
         for (language, saved) in &previous {
             if inputs.contains_key(language) || !allowed(language) {
