@@ -637,8 +637,11 @@ pub fn infer_quality(
         if previous.as_deref() != Some(&encoded) {
             db.execute_batch("BEGIN; DELETE FROM quality_context; DELETE FROM quality_parts; DELETE FROM quality_pages; DELETE FROM quality_census")?;
             db.execute("INSERT INTO quality_context VALUES(?)", [encoded])?;
-            let mut rows =
-                sql.prepare("SELECT id,revision FROM dump_page WHERE ns=0 AND redirect=0")?;
+            // Scan the full table in rowid order so the INTEGER PRIMARY KEY
+            // census is built sequentially, even with a namespace/title index.
+            let mut rows = sql.prepare(
+                "SELECT id,revision FROM dump_page NOT INDEXED WHERE ns=0 AND redirect=0",
+            )?;
             let mut rows = rows.query([])?;
             let mut insert = db.prepare("INSERT INTO quality_census VALUES(?,?)")?;
             while let Some(row) = rows.next()? {

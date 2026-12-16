@@ -155,8 +155,10 @@ impl ImportedGraph {
         ) {
             return Err("Staging SQL incompleto o non corrispondente al manifest".into());
         }
+        // The namespace/title index lacks the redirect flag. Probing the
+        // table by title for the entire census causes scattered network I/O.
         let expected = source.query_row(
-            "SELECT COUNT(*) FROM dump_page WHERE ns=0 AND redirect=0",
+            "SELECT COUNT(*) FROM dump_page NOT INDEXED WHERE ns=0 AND redirect=0",
             [],
             |r| r.get::<_, usize>(0),
         )?;
