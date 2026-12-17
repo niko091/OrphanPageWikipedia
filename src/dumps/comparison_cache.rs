@@ -458,7 +458,11 @@ pub fn compare_files(
             if let Some(published) = options.published {
                 seed_comparison_pairs(&mut connection, published)?;
             }
-            match_comparison(&mut connection)?;
+            if current.is_none() && workers > 1 && cache_kib > 8192 {
+                super::comparison::match_staged(&mut connection, workers.min(8), cache_kib)?;
+            } else {
+                match_comparison(&mut connection)?;
+            }
         }
         connection.close().map_err(|(_, e)| e)?;
         for (path, signature) in signatures {
