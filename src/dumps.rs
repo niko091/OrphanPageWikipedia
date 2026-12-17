@@ -96,7 +96,8 @@ mod comparison;
 use comparison::approved_graph;
 #[cfg(feature = "cli")]
 pub use comparison::{
-    comparison_schema, export_comparison_member, match_comparison, stage_comparison_graph,
+    comparison_schema, export_comparison_member, match_comparison, match_staged,
+    stage_comparison_graph,
 };
 #[cfg(feature = "cli")]
 mod comparison_cache;

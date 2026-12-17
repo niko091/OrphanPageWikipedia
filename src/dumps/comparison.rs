@@ -333,21 +333,22 @@ pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
 pub(super) fn comparison_blocks(
     connection: &rusqlite::Connection,
     language: &str,
+    range: (i64, i64),
     eligible_only: bool,
     mut consume: impl FnMut(&[i64]) -> DumpResult<usize>,
 ) -> DumpResult<()> {
     let sql = if eligible_only {
-        "SELECT p.id FROM pages p JOIN items i ON i.language=p.language AND i.id=p.id WHERE p.language=? AND p.orphan=1 AND p.id>? ORDER BY p.id LIMIT ?"
+        "SELECT p.id FROM pages p JOIN items i ON i.language=p.language AND i.id=p.id WHERE p.language=? AND p.orphan=1 AND p.id>? AND p.id<=? ORDER BY p.id LIMIT ?"
     } else {
-        "SELECT id FROM pages WHERE language=? AND orphan=1 AND id>? ORDER BY id LIMIT ?"
+        "SELECT id FROM pages WHERE language=? AND orphan=1 AND id>? AND id<=? ORDER BY id LIMIT ?"
     };
     let mut query = connection.prepare(sql)?;
-    let mut after = 0i64;
+    let mut after = range.0;
     let mut size = 512usize;
     loop {
         crate::runtime::check_cancelled()?;
         let ids = query
-            .query_map(rusqlite::params![language, after, size], |r| {
+            .query_map(rusqlite::params![language, after, range.1, size], |r| {
                 r.get::<_, i64>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -371,9 +372,11 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
     match_staged(connection, 1, 8192)
 }
 
-// Multiple connections are safe only on the private, locked staging database.
+/// Match staged graphs with a shared cache budget and private worker files.
+/// The caller must exclusively own the unpublished database and discard any
+/// failed merge. Only use a file-backed database with multiple workers.
 #[cfg(feature = "cli")]
-pub(super) fn match_staged(
+pub fn match_staged(
     connection: &mut rusqlite::Connection,
     workers: usize,
     cache_kib: u64,
@@ -453,13 +456,30 @@ pub(super) fn match_staged(
             mapped,
             ambiguous,
         };
-        let workers = workers.min(plan.wikis.len());
-        // Incremental and seeded comparisons must retain existing pair identities.
-        if workers < 2
-            || connection.query_row("SELECT EXISTS(SELECT 1 FROM comparison_pairs)", [], |r| {
-                r.get::<_, bool>(0)
-            })?
-        {
+        // A completed target edition can read its prior evidence directly.
+        // Partial or stale reference sets still need the incremental writer.
+        let mut complete = std::collections::BTreeSet::new();
+        let mut parallel = workers > 1;
+        if parallel {
+            let mut query = connection.prepare(
+                "SELECT language,reference,local_identity,reference_identity FROM comparison_pairs",
+            )?;
+            let mut rows = query.query([])?;
+            let mut counts = BTreeMap::<String, usize>::new();
+            while let Some(row) = rows.next()? {
+                let language = row.get::<_, String>(0)?;
+                let reference = row.get::<_, String>(1)?;
+                parallel &= language != reference
+                    && plan.identities.get(&language) == Some(&row.get(2)?)
+                    && plan.identities.get(&reference) == Some(&row.get(3)?);
+                *counts.entry(language).or_default() += 1;
+            }
+            for (language, count) in counts {
+                parallel &= count == plan.wikis.len() - 1;
+                complete.insert(language);
+            }
+        }
+        if !parallel {
             return plan.process(
                 connection,
                 &plan
@@ -467,22 +487,43 @@ pub(super) fn match_staged(
                     .keys()
                     .map(String::as_str)
                     .collect::<Vec<_>>(),
+                (0, i64::MAX),
+                MatchSource::Incremental,
             );
         }
 
-        // Balance large editions first. Each worker sees the entire graph, but
-        // owns disjoint target languages and a private file for all output rows.
-        let mut jobs = vec![(0usize, Vec::new()); workers];
+        // Derive non-overlapping ranges from real orphan IDs, not page counts
+        // or assumed ID density. Keep only the boundaries, never the evidence.
+        let mut jobs = Vec::new();
         let mut ordered = plan.wikis.iter().collect::<Vec<_>>();
         ordered.sort_by_key(|wiki| std::cmp::Reverse(wiki.2));
         for (language, _, count) in ordered {
-            let (load, group) = jobs
-                .iter_mut()
-                .min_by_key(|(load, group)| (*load, group.len()))
-                .ok_or("Nessun worker disponibile")?;
-            *load = load.saturating_add(*count);
-            group.push(language.as_str());
+            let source = if complete.contains(language) {
+                MatchSource::Completed
+            } else {
+                MatchSource::Fresh
+            };
+            let mut after = 0;
+            if *count > 2048 {
+                let mut stmt = connection.prepare(
+                    "SELECT id FROM pages WHERE language=? AND orphan=1 AND id>0 ORDER BY id",
+                )?;
+                let mut rows = stmt.query([language])?;
+                let mut n = 0;
+                while let Some(row) = rows.next()? {
+                    n += 1;
+                    if n == 1024 {
+                        let last = row.get(0)?;
+                        jobs.push((language.as_str(), (after, last), source));
+                        after = last;
+                        n = 0;
+                    }
+                }
+            }
+            jobs.push((language.as_str(), (after, i64::MAX), source));
         }
+        let workers = workers.min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
         let graph = connection
             .path()
             .filter(|p| !p.is_empty())
@@ -493,7 +534,8 @@ pub(super) fn match_staged(
         let kib = (cache_kib / workers as u64).saturating_sub(8192).max(8192);
         let parts = std::thread::scope(|scope| -> DumpResult<Vec<_>> {
             let mut tasks = Vec::new();
-            for (i, (_, group)) in jobs.into_iter().enumerate() {
+            for i in 0..workers {
+                let (jobs, next) = (&jobs, &next);
                 let path = scratch.path.join(format!("{i}.sqlite"));
                 let (graph, plan) = (&graph, &plan);
                 let tracing = crate::runtime::child_trace_settings();
@@ -506,7 +548,12 @@ pub(super) fn match_staged(
                             "PRAGMA temp_store=FILE; PRAGMA graph.cache_size=-{kib};
                              PRAGMA main.cache_size=-8192"
                         ))?;
-                        plan.process(&mut db, &group)?;
+                        while let Some(&(language, range, source)) =
+                            jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            crate::runtime::check_cancelled()?;
+                            plan.process(&mut db, &[language], range, source)?;
+                        }
                         db.close().map_err(|(_, e)| e)?;
                         Ok(path)
                     })
@@ -519,6 +566,7 @@ pub(super) fn match_staged(
         })?;
         // Never merge while another connection is reading the graph. The
         // staging file is discarded on any failure before manifest publication.
+        connection.execute_batch("DELETE FROM candidates; DELETE FROM comparison_metadata")?;
         for path in parts {
             crate::runtime::check_cancelled()?;
             connection.execute(
@@ -534,9 +582,18 @@ pub(super) fn match_staged(
             )?;
             tx.commit()?;
             connection.execute_batch("DETACH DATABASE part")?;
+            std::fs::remove_file(path)?;
         }
         Ok(())
     })
+}
+
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy)]
+enum MatchSource {
+    Incremental,
+    Fresh,
+    Completed,
 }
 
 #[cfg(feature = "cli")]
@@ -550,7 +607,13 @@ struct MatchPlan {
 
 #[cfg(feature = "cli")]
 impl MatchPlan {
-    fn process(&self, connection: &mut rusqlite::Connection, selected: &[&str]) -> DumpResult<()> {
+    fn process(
+        &self,
+        connection: &mut rusqlite::Connection,
+        selected: &[&str],
+        range: (i64, i64),
+        source: MatchSource,
+    ) -> DumpResult<()> {
         use rusqlite::{params, OptionalExtension};
         use serde_json::{json, Value};
         use std::collections::BTreeMap;
@@ -561,21 +624,29 @@ impl MatchPlan {
             mapped,
             ambiguous,
         } = self;
+        let shard = !matches!(source, MatchSource::Incremental);
         for &language in selected {
+            if matches!(source, MatchSource::Completed) {
+                continue;
+            }
             let identity = &identities[language];
             let mut references = Vec::new();
             for (other, reference) in identities {
                 if other == language {
                     continue;
                 }
-                let prior = connection
-                    .query_row(
-                        "SELECT local_identity,reference_identity FROM comparison_pairs
+                let prior = if shard {
+                    None
+                } else {
+                    connection
+                        .query_row(
+                            "SELECT local_identity,reference_identity FROM comparison_pairs
                          WHERE language=? AND reference=?",
-                        params![language, other],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()?;
+                            params![language, other],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?
+                };
                 if !prior.is_some_and(|(local, remote)| local == *identity && remote == *reference)
                 {
                     references.push(other.as_str());
@@ -585,15 +656,17 @@ impl MatchPlan {
                 continue;
             }
             let transaction = connection.transaction()?;
-            for other in &references {
-                transaction.execute(
-                    "DELETE FROM comparison_matches WHERE language=? AND reference=?",
-                    params![language, other],
-                )?;
-                transaction.execute(
-                    "DELETE FROM comparison_pairs WHERE language=? AND reference=?",
-                    params![language, other],
-                )?;
+            if !shard {
+                for other in &references {
+                    transaction.execute(
+                        "DELETE FROM comparison_matches WHERE language=? AND reference=?",
+                        params![language, other],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM comparison_pairs WHERE language=? AND reference=?",
+                        params![language, other],
+                    )?;
+                }
             }
             let placeholders = std::iter::repeat_n("?", references.len())
                 .collect::<Vec<_>>()
@@ -604,7 +677,7 @@ impl MatchPlan {
                 .collect::<Vec<_>>();
             let mut insert =
                 transaction.prepare("INSERT INTO comparison_matches VALUES(?,?,?,?,?,?)")?;
-            comparison_blocks(&transaction, language, true, |ids| {
+            comparison_blocks(&transaction, language, range, true, |ids| {
                 let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                 let mut query = transaction.prepare(&comparison_edge_query(&ids, &filter))?;
                 let mut rows = query.query(rusqlite::params_from_iter(bindings.iter()))?;
@@ -623,22 +696,31 @@ impl MatchPlan {
                 Ok(count)
             })?;
             drop(insert);
-            for other in references {
-                transaction.execute(
-                    "INSERT INTO comparison_pairs VALUES(?,?,?,?)",
-                    params![language, other, identity, identities[other]],
-                )?;
+            if range.0 == 0 {
+                for other in references {
+                    transaction.execute(
+                        "INSERT INTO comparison_pairs VALUES(?,?,?,?)",
+                        params![language, other, identity, identities[other]],
+                    )?;
+                }
             }
             transaction.commit()?;
         }
         let transaction = connection.transaction()?;
-        transaction.execute_batch("DELETE FROM candidates;DELETE FROM comparison_metadata")?;
+        if !shard {
+            transaction.execute_batch("DELETE FROM candidates;DELETE FROM comparison_metadata")?;
+        }
+        let matches = if matches!(source, MatchSource::Completed) {
+            "graph.comparison_matches"
+        } else {
+            "comparison_matches"
+        };
         for (language, mut metadata, _) in wikis
             .iter()
             .filter(|w| selected.contains(&w.0.as_str()))
             .cloned()
         {
-            comparison_blocks(&transaction, &language, false, |block| {
+            comparison_blocks(&transaction, &language, range, false, |block| {
                 let ids = block
                     .iter()
                     .map(i64::to_string)
@@ -683,7 +765,7 @@ impl MatchPlan {
                         .1
                         .push(counterpart);
                 }
-                let mut query=transaction.prepare(&format!("SELECT m.target,lp.id,lp.title,lp.outgoing,m.reference,bp.id,bp.title,bt.id,bt.title FROM comparison_matches m CROSS JOIN pages lp ON lp.language=m.language AND lp.id=m.source CROSS JOIN pages bp ON bp.language=m.reference AND bp.id=m.reference_source CROSS JOIN pages bt ON bt.language=m.reference AND bt.id=m.reference_target WHERE m.language=? AND m.target IN ({ids}) ORDER BY m.target,lp.outgoing!=0,lp.title,lp.id,m.reference"))?;
+                let mut query=transaction.prepare(&format!("SELECT m.target,lp.id,lp.title,lp.outgoing,m.reference,bp.id,bp.title,bt.id,bt.title FROM {matches} m CROSS JOIN pages lp ON lp.language=m.language AND lp.id=m.source CROSS JOIN pages bp ON bp.language=m.reference AND bp.id=m.reference_source CROSS JOIN pages bt ON bt.language=m.reference AND bt.id=m.reference_target WHERE m.language=? AND m.target IN ({ids}) ORDER BY m.target,lp.outgoing!=0,lp.title,lp.id,m.reference"))?;
                 let mut rows = query.query([&language])?;
                 let read =
                     |row: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, crate::CandidateEdge)> {
@@ -767,6 +849,9 @@ impl MatchPlan {
                 }
                 Ok(edge_count)
             })?;
+            if range.0 != 0 {
+                continue;
+            }
             metadata["comparison"] = json!({"rule":COMPARISON_RULE,"status":"compared","reference_languages":wikis.iter().filter(|w|w.0!=language).map(|w|&w.0).collect::<Vec<_>>(),"collections":provenance,"matching_source":"local page_props.wikibase_item from SQL dumps","ambiguous_items_excluded":ambiguous,"mapped_articles":mapped,"temporal_consistency":"independent_source_specific_intervals","interpretation":"candidates for manual review, not validated recommendations"});
             transaction.execute(
                 "INSERT INTO comparison_metadata VALUES(?,?)",
@@ -894,6 +979,49 @@ fn parallel_matches_preserve_serial_results_and_discard_failed_workers() -> Dump
             let sql =
                 format!("SELECT EXISTS(SELECT * FROM {a}{table} EXCEPT SELECT * FROM {b}{table})");
             assert!(!db.query_row(&sql, [], |r| r.get::<_, bool>(0))?, "{table}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn parallel_ranges_reuse_completed_targets_with_sparse_ids() -> DumpResult<()> {
+    let (dir, _) = export_directory(&std::env::temp_dir())?;
+    let mut db = rusqlite::Connection::open(dir.path.join("graph.sqlite"))?;
+    comparison_schema(&db)?;
+    db.execute_batch(
+        "INSERT INTO wikis VALUES('ca','{}',2050),('it','{}',2050),('en','{}',2050);
+         INSERT INTO comparison_inputs SELECT language,language,language,'{}' FROM wikis;
+         WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<2050)
+         INSERT INTO pages SELECT language,i*7,i,'Q'||i,'x',language!='ca' AND i>1,1,
+             language='ca' OR i=1,1,1,'{}' FROM wikis CROSS JOIN seq;
+         INSERT INTO items SELECT language,item,id FROM pages;
+         INSERT INTO edges SELECT language,id,7 FROM pages WHERE incoming>0;",
+    )?;
+    match_comparison(&mut db)?;
+    let tables = [
+        "comparison_matches",
+        "comparison_pairs",
+        "comparison_metadata",
+        "candidates",
+    ];
+    for table in tables {
+        db.execute_batch(&format!(
+            "CREATE TEMP TABLE saved_{table} AS SELECT * FROM {table}"
+        ))?;
+    }
+    for saved in ["ca", "en"] {
+        db.execute("DELETE FROM comparison_matches WHERE language!=?", [saved])?;
+        db.execute("DELETE FROM comparison_pairs WHERE language!=?", [saved])?;
+        match_staged(&mut db, 4, 65536)?;
+        for table in tables {
+            for (a, b) in [("", "saved_"), ("saved_", "")] {
+                let sql = format!(
+                    "SELECT EXISTS(SELECT * FROM {a}{table} EXCEPT SELECT * FROM {b}{table})"
+                );
+                assert!(!db.query_row(&sql, [], |r| r.get::<_, bool>(0))?, "{table}");
+            }
         }
     }
     Ok(())
