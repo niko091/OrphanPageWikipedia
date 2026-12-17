@@ -492,6 +492,34 @@ pub fn match_staged(
             );
         }
 
+        let graph = connection
+            .path()
+            .filter(|p| !p.is_empty())
+            .ok_or("Percorso staging mancante")?
+            .to_owned();
+        let (scratch, _) = export_directory(&std::env::temp_dir())?;
+        connection.execute_batch("PRAGMA shrink_memory")?;
+        // A page also contains its full observation JSON. Share one narrow
+        // read-only copy of matching columns across all worker connections
+        // instead of caching the large observation B-tree in every worker.
+        let lookup = scratch.path.join("lookup.sqlite");
+        let lookup = lookup.to_str().ok_or("Percorso non valido")?;
+        let mut index = rusqlite::Connection::open(lookup)?;
+        index.execute("ATTACH DATABASE ? AS graph", [&graph])?;
+        index.execute_batch(
+            "CREATE TABLE pages(language TEXT, id INTEGER, item TEXT, title TEXT,
+                incoming INTEGER, outgoing INTEGER, orphan INTEGER,
+                target_eligible INTEGER, source_eligible INTEGER,
+                PRIMARY KEY(language,id)) WITHOUT ROWID;",
+        )?;
+        let tx = index.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO main.pages
+             SELECT language,id,item,title,incoming,outgoing,orphan,target_eligible,source_eligible
+             FROM graph.pages ORDER BY language,id;
+             CREATE INDEX orphan_ids ON pages(language,id) WHERE orphan=1;",
+        )?;
+        tx.commit()?;
         // Derive non-overlapping ranges from real orphan IDs, not page counts
         // or assumed ID density. Keep only the boundaries, never the evidence.
         let mut jobs = Vec::new();
@@ -505,7 +533,7 @@ pub fn match_staged(
             };
             let mut after = 0;
             if *count > 2048 {
-                let mut stmt = connection.prepare(
+                let mut stmt = index.prepare(
                     "SELECT id FROM pages WHERE language=? AND orphan=1 AND id>0 ORDER BY id",
                 )?;
                 let mut rows = stmt.query([language])?;
@@ -522,15 +550,9 @@ pub fn match_staged(
             }
             jobs.push((language.as_str(), (after, i64::MAX), source));
         }
+        index.close().map_err(|(_, e)| e)?;
         let workers = workers.min(jobs.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let graph = connection
-            .path()
-            .filter(|p| !p.is_empty())
-            .ok_or("Percorso staging mancante")?
-            .to_owned();
-        let (scratch, _) = export_directory(&std::env::temp_dir())?;
-        connection.execute_batch("PRAGMA shrink_memory")?;
         let kib = (cache_kib / workers as u64).saturating_sub(8192).max(8192);
         let parts = std::thread::scope(|scope| -> DumpResult<Vec<_>> {
             let mut tasks = Vec::new();
@@ -543,10 +565,12 @@ pub fn match_staged(
                     crate::runtime::with_tracing(tracing, || -> DumpResult<_> {
                         let mut db = rusqlite::Connection::open(&path)?;
                         db.execute_batch(MATCH_SCHEMA)?;
+                        // SQLite resolves unqualified pages in attachment order.
+                        db.execute("ATTACH DATABASE ? AS lookup", [lookup])?;
                         db.execute("ATTACH DATABASE ? AS graph", [graph])?;
                         db.execute_batch(&format!(
                             "PRAGMA temp_store=FILE; PRAGMA graph.cache_size=-{kib};
-                             PRAGMA main.cache_size=-8192"
+                             PRAGMA lookup.mmap_size=2147418112; PRAGMA main.cache_size=-8192"
                         ))?;
                         while let Some(&(language, range, source)) =
                             jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
