@@ -605,6 +605,37 @@ struct MatchPlan {
     ambiguous: serde_json::Value,
 }
 
+// Keep fields in canonical JSON key order. Move each edge directly into the
+// final target record instead of cloning maps of strings and JSON values.
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct MatchEvidence {
+    language: String,
+    source_page_id: i64,
+    source_title: String,
+    target_page_id: i64,
+    target_title: String,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct MatchCandidate {
+    dead_end: bool,
+    evidence: Vec<MatchEvidence>,
+    out_degree: u64,
+    page_id: i64,
+    title: String,
+}
+
+#[cfg(feature = "cli")]
+#[derive(serde::Serialize)]
+struct MatchRecord<'a> {
+    candidate_count: Option<usize>,
+    candidates: Vec<MatchCandidate>,
+    counterparts: Vec<serde_json::Value>,
+    status: &'a str,
+}
+
 #[cfg(feature = "cli")]
 impl MatchPlan {
     fn process(
@@ -788,7 +819,7 @@ impl MatchPlan {
                 for id in block {
                     let (mut status, counterparts) =
                         prepared.remove(id).ok_or("Orfana non indicizzata")?;
-                    let mut candidates = Vec::<Value>::new();
+                    let mut candidates = Vec::<MatchCandidate>::new();
                     while current.as_ref().is_some_and(|r| r.0 == *id) {
                         let (_, edge) = current.take().ok_or("Evidenza mancante")?;
                         let (
@@ -812,16 +843,25 @@ impl MatchPlan {
                         {
                             return Err("Evidenza candidata non valida".into());
                         }
-                        let evidence = json!({"language":reference,"source_page_id":reference_source,"source_title":source_title,"target_page_id":reference_target,"target_title":target_title});
+                        let evidence = MatchEvidence {
+                            language: reference,
+                            source_page_id: reference_source,
+                            source_title,
+                            target_page_id: reference_target,
+                            target_title,
+                        };
                         if let Some(candidate) =
-                            candidates.last_mut().filter(|c| c["page_id"] == source)
+                            candidates.last_mut().filter(|c| c.page_id == source)
                         {
-                            candidate["evidence"]
-                                .as_array_mut()
-                                .ok_or("Evidenze mancanti")?
-                                .push(evidence);
+                            candidate.evidence.push(evidence);
                         } else {
-                            candidates.push(json!({"page_id":source,"title":title,"out_degree":outgoing,"dead_end":outgoing==0,"evidence":[evidence]}));
+                            candidates.push(MatchCandidate {
+                                dead_end: outgoing == 0,
+                                evidence: vec![evidence],
+                                out_degree: outgoing,
+                                page_id: source,
+                                title,
+                            });
                         }
                         edge_count += 1;
                         current = rows.next()?.map(read).transpose()?;
@@ -838,7 +878,12 @@ impl MatchPlan {
                     } else {
                         None
                     };
-                    let record = json!({"status":status,"candidate_count":count,"counterparts":counterparts,"candidates":candidates});
+                    let record = MatchRecord {
+                        status,
+                        candidate_count: count,
+                        counterparts,
+                        candidates,
+                    };
                     transaction.execute(
                         "INSERT INTO candidates VALUES(?,?,?,?,?)",
                         params![language, id, status, count, serde_json::to_string(&record)?],
