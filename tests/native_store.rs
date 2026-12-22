@@ -1180,3 +1180,73 @@ fn catalog_keeps_disjoint_releases_and_scopes_editorial_evidence() {
     fs::copy(&inputs[1].1, &inputs[0].1).unwrap();
     assert!(Census::open(&path).is_err());
 }
+
+#[test]
+fn combine_censuses_preserves_data_and_refuses_mixed_or_overlapping_inputs() {
+    let a = Fixture::new("20261201");
+    let b = Fixture::pair("20261201", &[], ["ca", "it"]);
+    let old = Fixture::pair("20261001", &[], ["ca", "it"]);
+    for f in [&a, &b, &old] {
+        f.publish();
+    }
+    let out = a.root.join("combined.sqlite");
+    let originals = [fs::read(a.db()).unwrap(), fs::read(b.db()).unwrap()];
+    assert!(store::combine_censuses(&[a.db(), old.db()], &out).is_err());
+    assert!(store::combine_censuses(&[a.db(), a.db()], &out).is_err());
+    assert!(!out.exists());
+    let run = Command::new(env!("CARGO_BIN_EXE_orphanwiki"))
+        .args(["dashboard", "--collection-database"])
+        .arg(&out)
+        .arg("--combine-censuses")
+        .arg(a.db())
+        .arg(b.db())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let db = Census::open(&out).unwrap();
+    db.verify().unwrap();
+    let m = db.manifest().unwrap();
+    assert_eq!(m.as_array().unwrap().len(), 5);
+    for (i, w) in [&a, &b].iter().enumerate() {
+        assert_eq!(originals[i], fs::read(w.db()).unwrap());
+        let src = Census::open(&w.db()).unwrap();
+        for entry in w
+            .entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] != "aggregate")
+        {
+            let detail = format!("{}/1.json", entry["connections_dir"].as_str().unwrap());
+            assert_eq!(
+                db.resource(&detail).unwrap(),
+                src.resource(&detail).unwrap()
+            );
+            assert_eq!(
+                db.resource(entry["summary_file"].as_str().unwrap())
+                    .unwrap(),
+                src.resource(entry["summary_file"].as_str().unwrap())
+                    .unwrap()
+            );
+        }
+        for kind in ["articles", "creators", "cards"] {
+            let q = w.request(kind);
+            assert_eq!(db.query(&q, &[]).unwrap(), src.query(&q, &[]).unwrap());
+        }
+    }
+    let summary = db.resource(m[4]["summary_file"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["census_page_count"], 252);
+    assert_eq!(summary["reports"]["overview"]["orphans"], 244);
+    assert_eq!(summary["metadata"]["comparison_coverage"], "partial");
+    assert!(db.resource("all.json").is_err());
+    let mut articles = a.request("articles");
+    articles.dataset = m[4]["file"].as_str().unwrap().into();
+    assert_eq!(db.query(&articles, &[]).unwrap()["total"], 252);
+    articles.kind = "creators".into();
+    assert_eq!(db.query(&articles, &[]).unwrap()["total"], 16);
+    assert!(store::combine_censuses(&[a.db(), b.db()], &out).is_err());
+}

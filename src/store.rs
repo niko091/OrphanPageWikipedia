@@ -2,7 +2,7 @@
 //! JSON is an HTTP encoding and a lossless encoding of scientific attributes,
 //! not a second on-disk publication. Reviews live in their independent store.
 mod catalog;
-pub use catalog::publish_editorial_catalog;
+pub use catalog::{combine_censuses, publish_editorial_catalog};
 mod publication;
 mod query;
 mod resources;

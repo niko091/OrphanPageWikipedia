@@ -35,7 +35,12 @@ impl Invocation {
     pub(super) fn run_dashboard(&self) -> Result<(), String> {
         let folder = self.path("data-dir")?;
         let destination = self.args.get_one::<String>("collection-database");
-        if let Some(path) = self.args.get_one::<String>("editorial-catalog") {
+        if let Some(paths) = self.args.get_many::<String>("combine-censuses") {
+            let inputs = paths.map(|p| self.root.join(p)).collect::<Vec<_>>();
+            let output = self.root.join(destination.ok_or("Destinazione mancante")?);
+            orphanwiki::store::combine_censuses(&inputs, &output)
+                .map_err(|error| error.to_string())?;
+        } else if let Some(path) = self.args.get_one::<String>("editorial-catalog") {
             let paths = self
                 .args
                 .get_many::<String>("member")
