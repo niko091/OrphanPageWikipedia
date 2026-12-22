@@ -731,15 +731,17 @@ fn import_member(
                 record["status"].as_str(),
                 encode(&record)?
             ])?;
-        let candidates = candidates.as_array().ok_or("Candidate non valide")?;
+        let candidates = match candidates {
+            Value::Array(items) => items,
+            _ => return Err("Candidate non valide".into()),
+        };
         if record["candidate_count"]
             .as_u64()
             .is_some_and(|n| n != candidates.len() as u64)
         {
             return Err("Conteggio delle candidate non corrispondente".into());
         }
-        for (position, candidate) in candidates.iter().enumerate() {
-            let mut candidate = candidate.clone();
+        for (position, mut candidate) in candidates.into_iter().enumerate() {
             let source = candidate["page_id"]
                 .as_i64()
                 .filter(|n| *n > 0 && *n != id)
@@ -749,25 +751,31 @@ fn import_member(
                 .ok_or("Candidata non valida")?
                 .remove("evidence")
                 .ok_or("Evidenze mancanti")?;
-            let edges = edges.as_array().ok_or("Evidenze non valide")?;
-            let mut references = BTreeSet::new();
-            let mut first_edge = None;
-            for (index, edge) in edges
-                .iter()
-                .enumerate()
-                .filter(|(_, edge)| dumps::editorial_reference(edge, language))
-            {
-                references.insert(edge["language"].as_str().ok_or("Lingua mancante")?);
-                first_edge.get_or_insert(index);
-            }
-            candidate["reference_count"] = json!(references.len());
+            let edges = match edges {
+                Value::Array(items) => items,
+                _ => return Err("Evidenze non valide".into()),
+            };
+            let (reference_count, first_edge) = {
+                let mut references = BTreeSet::new();
+                let mut first_edge = None;
+                for (index, edge) in edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, edge)| dumps::editorial_reference(edge, language))
+                {
+                    references.insert(edge["language"].as_str().ok_or("Lingua mancante")?);
+                    first_edge.get_or_insert(index);
+                }
+                (references.len(), first_edge)
+            };
+            candidate["reference_count"] = json!(reference_count);
             // These are properties of this publication's XML, never an inherited assertion.
             let fields = candidate.as_object_mut().ok_or("Candidata non valida")?;
             fields.remove("local_mention");
             fields.remove("mention_revision");
             let first_edge = first_edge.filter(|_| dumps::editorial_title(&candidate["title"]));
             tx.prepare_cached("INSERT INTO support VALUES(?,?,?,?,?)")?
-                .execute(params![language, id, source, references.len(), first_edge])?;
+                .execute(params![language, id, source, reference_count, first_edge])?;
             let title = intern(
                 tx,
                 &mut title_cache,
@@ -790,32 +798,22 @@ fn import_member(
                     title,
                     encode(&candidate)?
                 ])?;
-            for (position, edge) in edges.iter().enumerate() {
-                let reference = edge["language"]
-                    .as_str()
-                    .filter(|s| *s != language)
+            for (position, mut edge) in edges.into_iter().enumerate() {
+                let fields = edge
+                    .as_object_mut()
                     .ok_or("Lingua di riferimento non valida")?;
-                let source_title = intern(
-                    tx,
-                    &mut title_cache,
-                    edge["source_title"]
-                        .as_str()
-                        .ok_or("Titolo riferimento mancante")?,
-                )?;
-                let target_title = intern(
-                    tx,
-                    &mut title_cache,
-                    edge["target_title"]
-                        .as_str()
-                        .ok_or("Titolo riferimento mancante")?,
-                )?;
-                let mut attributes = edge.clone();
-                for field in ["source_title", "target_title", "language"] {
-                    attributes
-                        .as_object_mut()
-                        .ok_or("Evidenza non valida")?
-                        .remove(field);
-                }
+                let reference = match fields.remove("language") {
+                    Some(Value::String(value)) if value != language => value,
+                    _ => return Err("Lingua di riferimento non valida".into()),
+                };
+                let source_title = match fields.remove("source_title") {
+                    Some(Value::String(value)) => intern(tx, &mut title_cache, &value)?,
+                    _ => return Err("Titolo riferimento mancante".into()),
+                };
+                let target_title = match fields.remove("target_title") {
+                    Some(Value::String(value)) => intern(tx, &mut title_cache, &value)?,
+                    _ => return Err("Titolo riferimento mancante".into()),
+                };
                 tx.prepare_cached("INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?)")?
                     .execute(params![
                         language,
@@ -825,7 +823,7 @@ fn import_member(
                         reference,
                         source_title,
                         target_title,
-                        encode(&attributes)?
+                        encode(&edge)?
                     ])?;
             }
         }
