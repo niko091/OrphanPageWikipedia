@@ -290,7 +290,7 @@ pub fn stage_comparison_graph(
 #[cfg(feature = "cli")]
 pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
     format!(
-        "SELECT p.id,lp.id,lp.title,lp.outgoing,ti.language,bp.id,bp.title,bt.id,bt.title
+        "SELECT p.id,lp.id,ti.language,bp.id,bt.id
         FROM pages p
         CROSS JOIN items ti ON ti.item=p.item AND ti.language!=p.language
         CROSS JOIN edges e ON e.language=ti.language AND e.target=ti.id
@@ -300,8 +300,7 @@ pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
         CROSS JOIN pages bp ON bp.language=si.language AND bp.id=si.id
         CROSS JOIN pages bt ON bt.language=ti.language AND bt.id=ti.id
         WHERE p.language=? AND p.id IN ({ids}) AND li.id!=p.id
-          AND lp.source_eligible=1 AND bp.source_eligible=1 AND bt.target_eligible=1 {references}
-        ORDER BY p.id,lp.outgoing!=0,lp.title,lp.id,ti.language"
+          AND lp.source_eligible=1 AND bp.source_eligible=1 AND bt.target_eligible=1 {references}"
     )
 }
 
@@ -432,11 +431,11 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
                 while let Some(row) = rows.next()? {
                     insert.execute(params![
                         language,
-                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(2)?,
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(7)?
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?
                     ])?;
                     count += 1;
                 }
