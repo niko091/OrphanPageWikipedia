@@ -35,7 +35,20 @@ impl Invocation {
     pub(super) fn run_dashboard(&self) -> Result<(), String> {
         let folder = self.path("data-dir")?;
         let destination = self.args.get_one::<String>("collection-database");
-        if self.args.get_flag("refresh-registration-cohorts") {
+        if let Some(path) = self.args.get_one::<String>("editorial-catalog") {
+            let paths = self
+                .args
+                .get_many::<String>("member")
+                .ok_or("Raccolte mancanti")?
+                .map(|p| self.root.join(p))
+                .collect::<Vec<_>>();
+            let pairs = paths
+                .chunks_exact(2)
+                .map(|p| (p[0].clone(), p[1].clone()))
+                .collect::<Vec<_>>();
+            orphanwiki::store::publish_editorial_catalog(&pairs, &self.root.join(path))
+                .map_err(|error| error.to_string())?;
+        } else if self.args.get_flag("refresh-registration-cohorts") {
             let database = destination.map_or_else(
                 || folder.join("collection.sqlite"),
                 |path| self.root.join(path),

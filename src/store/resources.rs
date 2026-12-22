@@ -2,6 +2,17 @@ use super::*;
 
 impl Census {
     pub(super) fn record(&self, language: &str, id: i64, short: bool) -> DumpResult<Value> {
+        // Interned title IDs and candidate edges are local to one publication.
+        let scope = if self.catalog.is_empty() {
+            String::new()
+        } else {
+            let i = self
+                .catalog
+                .iter()
+                .position(|m| m.languages.contains(language))
+                .ok_or("Lingua non presente nel catalogo")?;
+            format!("WITH candidates AS (SELECT * FROM part{i}.candidates), texts AS (SELECT * FROM part{i}.texts), pages AS (SELECT * FROM part{i}.pages), shortlists AS (SELECT * FROM part{i}.shortlists), evidence AS (SELECT * FROM part{i}.evidence) ")
+        };
         let stored: Option<String> = self
             .db
             .query_row(
@@ -17,7 +28,7 @@ impl Census {
         } else {
             "SELECT c.source,c.data,t.value,p.category FROM candidates c JOIN texts t ON t.id=c.title_id LEFT JOIN pages p ON p.language=c.language AND p.id=c.source WHERE c.language=? AND c.target=? ORDER BY c.position"
         };
-        let mut query = self.db.prepare(sql)?;
+        let mut query = self.db.prepare(&format!("{scope}{sql}"))?;
         let mut rows = query.query(params![language, id])?;
         let mut candidates = Vec::new();
         while let Some(row) = rows.next()? {
@@ -29,7 +40,7 @@ impl Census {
             candidate["category"] = json!(row.get::<_, Option<String>>(3)?);
             if short && candidate.get("reference_count").is_none() {
                 // Previously published compact cards also carry only their first reference.
-                let mut refs=self.db.prepare_cached("SELECT count(DISTINCT e.reference_language) FROM evidence e JOIN texts a ON a.id=e.source_title_id JOIN texts b ON b.id=e.target_title_id WHERE e.language=? AND e.target=? AND e.source=? AND trim(a.value)!='' AND trim(b.value)!=''")?;
+                let mut refs=self.db.prepare_cached(&format!("{scope}SELECT count(DISTINCT e.reference_language) FROM evidence e JOIN texts a ON a.id=e.source_title_id JOIN texts b ON b.id=e.target_title_id WHERE e.language=? AND e.target=? AND e.source=? AND trim(a.value)!='' AND trim(b.value)!=''"))?;
                 let count: i64 = refs.query_row(params![language, id, source], |r| r.get(0))?;
                 candidate["reference_count"] = json!(count);
             }
@@ -38,7 +49,7 @@ impl Census {
             } else {
                 ""
             };
-            let mut edges=self.db.prepare(&format!("SELECT e.data,e.reference_language,a.value,b.value FROM evidence e JOIN texts a ON a.id=e.source_title_id JOIN texts b ON b.id=e.target_title_id{join} WHERE e.language=? AND e.target=? AND e.source=? ORDER BY e.position"))?;
+            let mut edges=self.db.prepare(&format!("{scope}SELECT e.data,e.reference_language,a.value,b.value FROM evidence e JOIN texts a ON a.id=e.source_title_id JOIN texts b ON b.id=e.target_title_id{join} WHERE e.language=? AND e.target=? AND e.source=? ORDER BY e.position"))?;
             let mut rows = edges.query(params![language, id, source])?;
             let mut evidence = Vec::new();
             while let Some(row) = rows.next()? {

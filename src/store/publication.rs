@@ -2,7 +2,35 @@ use super::*;
 use crate::dashboard::RegistrationCohortCounts;
 use std::path::PathBuf;
 
-fn publication_lock(destination: &Path) -> DumpResult<File> {
+pub(super) const COLLECTION_SCHEMA: &str = "PRAGMA page_size=4096; PRAGMA cache_size=-16384; PRAGMA temp_store=FILE;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE publication(key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE datasets(language TEXT PRIMARY KEY, file TEXT NOT NULL UNIQUE, entry TEXT NOT NULL,
+                metadata TEXT NOT NULL, page_count INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE documents(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE texts(id INTEGER PRIMARY KEY,value TEXT NOT NULL UNIQUE);
+            CREATE TABLE provenance(language TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(language,kind)) WITHOUT ROWID;
+            CREATE TABLE pages(language TEXT NOT NULL,id INTEGER NOT NULL,position INTEGER NOT NULL,title TEXT NOT NULL,title_fold TEXT NOT NULL,
+                orphan INTEGER NOT NULL,category TEXT,category_fold TEXT,special INTEGER NOT NULL,redirect INTEGER NOT NULL,
+                length INTEGER,created INTEGER,topic_status TEXT,data TEXT NOT NULL,
+                PRIMARY KEY(language,id),FOREIGN KEY(language) REFERENCES datasets(language)) WITHOUT ROWID;
+            CREATE TABLE topics(language TEXT NOT NULL,page_id INTEGER NOT NULL,label TEXT NOT NULL,
+                PRIMARY KEY(language,page_id,label),FOREIGN KEY(language,page_id) REFERENCES pages(language,id)) WITHOUT ROWID;
+            CREATE TABLE targets(language TEXT NOT NULL,id INTEGER NOT NULL,count INTEGER,status TEXT,data TEXT NOT NULL,
+                PRIMARY KEY(language,id),FOREIGN KEY(language,id) REFERENCES pages(language,id)) WITHOUT ROWID;
+            CREATE TABLE candidates(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,title_id INTEGER NOT NULL REFERENCES texts(id),data TEXT NOT NULL,
+                PRIMARY KEY(language,target,source),UNIQUE(language,target,position),
+                FOREIGN KEY(language,target) REFERENCES targets(language,id),
+                FOREIGN KEY(language,source) REFERENCES pages(language,id)) WITHOUT ROWID;
+            CREATE TABLE evidence(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,
+                reference_language TEXT NOT NULL,source_title_id INTEGER NOT NULL REFERENCES texts(id),target_title_id INTEGER NOT NULL REFERENCES texts(id),data TEXT NOT NULL,PRIMARY KEY(language,target,source,position),
+                FOREIGN KEY(language,target,source) REFERENCES candidates(language,target,source)) WITHOUT ROWID;
+            CREATE TABLE shortlists(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,evidence_position INTEGER NOT NULL,
+                PRIMARY KEY(language,target,source),FOREIGN KEY(language,target,source) REFERENCES candidates(language,target,source)) WITHOUT ROWID;
+            CREATE TABLE creators(dataset TEXT NOT NULL,key TEXT NOT NULL,key_fold TEXT NOT NULL,articles INTEGER,total INTEGER NOT NULL,
+                orphans INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(dataset,key)) WITHOUT ROWID;";
+
+pub(super) fn publication_lock(destination: &Path) -> DumpResult<File> {
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -14,7 +42,7 @@ fn publication_lock(destination: &Path) -> DumpResult<File> {
     Ok(lock)
 }
 
-fn verify_and_close(db: Connection) -> DumpResult<()> {
+pub(super) fn verify_and_close(db: Connection) -> DumpResult<()> {
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" {
         return Err("Database non integro".into());
@@ -23,7 +51,7 @@ fn verify_and_close(db: Connection) -> DumpResult<()> {
     Ok(())
 }
 
-fn install_collection(temporary: &Path, destination: &Path, parent: &Path) -> DumpResult<()> {
+pub(super) fn install_collection(temporary: &Path, destination: &Path, parent: &Path) -> DumpResult<()> {
     File::open(temporary)?.sync_all()?;
     crate::runtime::check_cancelled()?;
     std::fs::rename(temporary, destination)?;
@@ -58,33 +86,7 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
     ));
     let result = (|| -> DumpResult<()> {
         let mut db = Connection::open(&temporary)?;
-        db.execute_batch("PRAGMA page_size=4096; PRAGMA cache_size=-16384; PRAGMA temp_store=FILE;
-            PRAGMA foreign_keys=ON;
-            CREATE TABLE publication(key TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;
-            CREATE TABLE datasets(language TEXT PRIMARY KEY, file TEXT NOT NULL UNIQUE, entry TEXT NOT NULL,
-                metadata TEXT NOT NULL, page_count INTEGER NOT NULL) WITHOUT ROWID;
-            CREATE TABLE documents(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
-            CREATE TABLE texts(id INTEGER PRIMARY KEY,value TEXT NOT NULL UNIQUE);
-            CREATE TABLE provenance(language TEXT NOT NULL,kind TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(language,kind)) WITHOUT ROWID;
-            CREATE TABLE pages(language TEXT NOT NULL,id INTEGER NOT NULL,position INTEGER NOT NULL,title TEXT NOT NULL,title_fold TEXT NOT NULL,
-                orphan INTEGER NOT NULL,category TEXT,category_fold TEXT,special INTEGER NOT NULL,redirect INTEGER NOT NULL,
-                length INTEGER,created INTEGER,topic_status TEXT,data TEXT NOT NULL,
-                PRIMARY KEY(language,id),FOREIGN KEY(language) REFERENCES datasets(language)) WITHOUT ROWID;
-            CREATE TABLE topics(language TEXT NOT NULL,page_id INTEGER NOT NULL,label TEXT NOT NULL,
-                PRIMARY KEY(language,page_id,label),FOREIGN KEY(language,page_id) REFERENCES pages(language,id)) WITHOUT ROWID;
-            CREATE TABLE targets(language TEXT NOT NULL,id INTEGER NOT NULL,count INTEGER,status TEXT,data TEXT NOT NULL,
-                PRIMARY KEY(language,id),FOREIGN KEY(language,id) REFERENCES pages(language,id)) WITHOUT ROWID;
-            CREATE TABLE candidates(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,title_id INTEGER NOT NULL REFERENCES texts(id),data TEXT NOT NULL,
-                PRIMARY KEY(language,target,source),UNIQUE(language,target,position),
-                FOREIGN KEY(language,target) REFERENCES targets(language,id),
-                FOREIGN KEY(language,source) REFERENCES pages(language,id)) WITHOUT ROWID;
-            CREATE TABLE evidence(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,
-                reference_language TEXT NOT NULL,source_title_id INTEGER NOT NULL REFERENCES texts(id),target_title_id INTEGER NOT NULL REFERENCES texts(id),data TEXT NOT NULL,PRIMARY KEY(language,target,source,position),
-                FOREIGN KEY(language,target,source) REFERENCES candidates(language,target,source)) WITHOUT ROWID;
-            CREATE TABLE shortlists(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,evidence_position INTEGER NOT NULL,
-                PRIMARY KEY(language,target,source),FOREIGN KEY(language,target,source) REFERENCES candidates(language,target,source)) WITHOUT ROWID;
-            CREATE TABLE creators(dataset TEXT NOT NULL,key TEXT NOT NULL,key_fold TEXT NOT NULL,articles INTEGER,total INTEGER NOT NULL,
-                orphans INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(dataset,key)) WITHOUT ROWID;")?;
+        db.execute_batch(COLLECTION_SCHEMA)?;
         let tx = db.transaction()?;
         tx.execute_batch("CREATE TEMP TABLE support(language TEXT,target INTEGER,source INTEGER,editions INTEGER,first_edge INTEGER,PRIMARY KEY(language,source,target)) WITHOUT ROWID")?;
         let mut manifest = Vec::new();

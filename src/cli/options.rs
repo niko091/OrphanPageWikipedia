@@ -229,6 +229,10 @@ pub(crate) fn command() -> Command {
             Command::new("dashboard").about("Verifica la raccolta o prepara la dashboard")
                 .arg(path_option("data-dir", "web/data"))
                 .arg(option("collection-database").help("Database SQLite da pubblicare dagli export approvati o da aggiornare con --refresh-registration-cohorts"))
+                .arg(option("editorial-catalog").requires("member").conflicts_with_all(["collection-database","refresh-registration-cohorts"])
+                    .help("Crea un indice di consultazione per copie editoriali di edizioni disgiunte"))
+                .arg(option("member").num_args(2).action(ArgAction::Append).requires("editorial-catalog")
+                    .value_names(["CENSUS","COPY"]).help("Censimento completo e copia editoriale nella cartella del catalogo, ripetibile"))
                 .arg(Arg::new("refresh-registration-cohorts").long("refresh-registration-cohorts").action(ArgAction::SetTrue)
                     .help("Ricalcola i lustri di registrazione dai dati della raccolta SQLite locale")),
             content, quality, refresh, downloads, imported, history, compare, topics, analyze, serve, pipeline, benchmark,

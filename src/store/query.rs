@@ -14,6 +14,9 @@ impl Census {
     pub fn query(&self, request: &PageQuery, closed: &[(String, u64, u64)]) -> DumpResult<Value> {
         request.validate()?;
         let entry = self.entry(&request.dataset)?;
+        if request.kind != "cards" && entry["explorers"] == false {
+            return Err("Esplorazione non disponibile per questa raccolta".into());
+        }
         let aggregate = entry["kind"] == "aggregate";
         let language = entry["language"].as_str().ok_or("Lingua mancante")?;
         // Lists need only the approved summary's identity and census size.
@@ -110,7 +113,14 @@ impl Census {
                 conditions.push("p.redirect=0".into());
             }
             if !request.show_without_connections {
-                conditions.push("t.count>0".into());
+                conditions.push(
+                    if self.catalog.is_empty() {
+                        "t.count>0"
+                    } else {
+                        "p.local_count>0"
+                    }
+                    .into(),
+                );
             }
             if !request.hidden_categories.is_empty() {
                 let placeholders = vec!["?"; request.hidden_categories.len()].join(",");
@@ -159,12 +169,18 @@ impl Census {
         } else {
             ("", "NULL")
         };
+        let (source, candidate_count) = if !self.catalog.is_empty() && !target_join.is_empty() {
+            // Join inside each branch so SQLite never materializes the combined targets.
+            ("catalog_pages p".to_owned(), "p.local_count")
+        } else {
+            (format!("pages p{target_join}"), candidate_count)
+        };
         // A CTE binds translated labels once, shared by filter and ordering.
         let prefix=format!("WITH listed AS (SELECT p.*,{candidate_count} AS candidate_count,{label} AS display_label,
             EXISTS(SELECT 1 FROM shortlists s WHERE s.language=p.language AND s.target=p.id) AND NOT EXISTS(SELECT 1 FROM shortlists s WHERE s.language=p.language AND s.target=p.id AND NOT EXISTS(SELECT 1 FROM closed c WHERE c.language=s.language AND c.target=s.target AND c.source=s.source)) AS reviewed,
             coalesce((SELECT sum(w.weight) FROM topics x JOIN weights w ON w.label=x.label WHERE x.language=p.language AND x.page_id=p.id),0) AS topic_score,
             coalesce((SELECT weight FROM affinities a WHERE a.language=p.language),0) AS language_score
-            FROM pages p{target_join}{} )",if conditions.is_empty(){String::new()}else{format!(" WHERE {}",conditions.join(" AND "))});
+            FROM {source}{} )",if conditions.is_empty(){String::new()}else{format!(" WHERE {}",conditions.join(" AND "))});
         let mut bindings = labels
             .into_iter()
             .map(rusqlite::types::Value::from)

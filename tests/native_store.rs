@@ -29,6 +29,9 @@ impl Fixture {
         Self::with_categories(release, &[])
     }
     fn with_categories(release: &str, categories: &[(i64, &str)]) -> Self {
+        Self::pair(release, categories, ["vec", "lmo"])
+    }
+    fn pair(release: &str, categories: &[(i64, &str)], [a, b]: [&str; 2]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "orphanwiki-store-{}",
             orphanwiki::runtime::unique_id()
@@ -36,7 +39,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         let mut entries = Vec::new();
         let mut members = Vec::new();
-        for (language, reference) in [("vec", "lmo"), ("lmo", "vec")] {
+        for (language, reference) in [(a, b), (b, a)] {
             let meta = json!({"language":language,"complete":true,"started_at":"2026-10-01T00:00:00Z","finished_at":"2026-10-02T00:00:00Z",
                 "sql_release":release,"history":{"status":"collected","history_release":"2026-09"},
                 "quality":{"status":"collected","content_release":"2026-10-01"},"topics":{"status":"predicted"},"measures_rule":"creation_quality_creators_v3"});
@@ -1075,4 +1078,105 @@ fn missing_required_resources_and_comparison_rows_are_errors() {
             entry["profile_topics_dir"].as_str().unwrap()
         ))
         .is_err());
+}
+
+#[test]
+fn catalog_keeps_disjoint_releases_and_scopes_editorial_evidence() {
+    let a = Fixture::new("20261001");
+    let b = Fixture::pair("20261201", &[], ["ca", "it"]);
+    let mut inputs = Vec::new();
+    for (fixture, name) in [(&a, "first.sqlite"), (&b, "second.sqlite")] {
+        fixture.publish();
+        let copy = a.root.join(name);
+        // Synthetic members deliberately share page IDs and interned title IDs.
+        // Keep their source receipts distinct even when publication dates overlap.
+        let hash: String = rusqlite::Connection::open_with_flags(
+            fixture.db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT data FROM publication WHERE key='integrity_sha256'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+        let mut entries = fixture.entries.clone();
+        for entry in entries.as_array_mut().unwrap() {
+            entry["explorers"] = json!(false);
+        }
+        write(&fixture.root.join("manifest.json"), &entries);
+        store::publish(
+            &fixture.root,
+            &copy,
+            &json!({"compact_for_editorial":true,"source_integrity_sha256":hash}),
+        )
+        .unwrap();
+        inputs.push((fixture.db(), copy));
+    }
+    let path = a.root.join("catalog.sqlite");
+    assert!(
+        store::publish_editorial_catalog(&[inputs[0].clone(), inputs[0].clone()], &path).is_err()
+    );
+    let mut mismatched = inputs.clone();
+    mismatched[0].1 = inputs[1].1.clone();
+    assert!(store::publish_editorial_catalog(&mismatched, &path).is_err());
+    let output = Command::new(env!("CARGO_BIN_EXE_orphanwiki"))
+        .args(["dashboard", "--editorial-catalog"])
+        .arg(&path)
+        .arg("--member")
+        .arg(&inputs[0].0)
+        .arg(&inputs[0].1)
+        .arg("--member")
+        .arg(&inputs[1].0)
+        .arg(&inputs[1].1)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(store::publish_editorial_catalog(&inputs, &path).is_err());
+    let db = Census::open(&path).unwrap();
+    db.verify_metadata().unwrap();
+    db.verify().unwrap();
+    let manifest = db.manifest().unwrap();
+    assert_eq!(manifest.as_array().unwrap().len(), 5);
+    let all = &manifest[4];
+    let index = db.resource(all["file"].as_str().unwrap()).unwrap();
+    assert_eq!(index["members"].as_array().unwrap().len(), 4);
+    let summary = db.resource(all["summary_file"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["census_page_count"], 252);
+    assert_eq!(summary["reports"]["overview"]["orphans"], 244);
+    assert_eq!(summary["metadata"]["comparison_coverage"], "partial");
+    for (i, w) in [&a, &b].iter().enumerate() {
+        let src = Census::open(&inputs[i].1).unwrap();
+        let entry = &w.entries[0];
+        let path = format!("{}/1.json", entry["connections_dir"].as_str().unwrap());
+        assert_eq!(db.resource(&path).unwrap(), src.resource(&path).unwrap());
+        let mut query = w.request("cards");
+        query.order = "personalized".into();
+        assert_eq!(
+            db.query(&query, &[]).unwrap(),
+            src.query(&query, &[]).unwrap()
+        );
+    }
+    let mut q = a.request("cards");
+    q.dataset = all["file"].as_str().unwrap().to_string();
+    let cards = db.query(&q, &[]).unwrap();
+    let mut group_query = a.request("cards");
+    group_query.dataset = "all.json".into();
+    let sum = inputs
+        .iter()
+        .map(|(_, p)| {
+            Census::open(p).unwrap().query(&group_query, &[]).unwrap()["total"]
+                .as_u64()
+                .unwrap()
+        })
+        .sum::<u64>();
+    assert_eq!(cards["total"], sum);
+    drop(db);
+    fs::copy(&inputs[1].1, &inputs[0].1).unwrap();
+    assert!(Census::open(&path).is_err());
 }

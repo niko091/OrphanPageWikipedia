@@ -1,6 +1,8 @@
 //! One immutable, relational publication for the complete selected census.
 //! JSON is an HTTP encoding and a lossless encoding of scientific attributes,
 //! not a second on-disk publication. Reviews live in their independent store.
+mod catalog;
+pub use catalog::publish_editorial_catalog;
 mod publication;
 mod query;
 mod resources;
@@ -66,6 +68,18 @@ fn decode_page(data: String, id: i64, title: String, orphan: bool) -> DumpResult
 }
 
 fn fingerprint(db: &Connection) -> DumpResult<String> {
+    fingerprint_schema(db, "main")
+}
+
+fn fingerprint_schema(db: &Connection, schema: &str) -> DumpResult<String> {
+    fingerprint_with_pages(db, schema, |_| Ok(()))
+}
+
+fn fingerprint_with_pages(
+    db: &Connection,
+    schema: &str,
+    mut observe: impl FnMut(&rusqlite::Row<'_>) -> DumpResult<()>,
+) -> DumpResult<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for (table, order) in [
@@ -89,11 +103,16 @@ fn fingerprint(db: &Connection) -> DumpResult<String> {
         } else {
             ""
         };
-        let mut query = db.prepare(&format!("SELECT * FROM {table}{exclude} ORDER BY {order}"))?;
+        let mut query = db.prepare(&format!(
+            "SELECT * FROM {schema}.{table}{exclude} ORDER BY {order}"
+        ))?;
         let columns = query.column_count();
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             crate::runtime::check_cancelled()?;
+            if table == "pages" {
+                observe(row)?;
+            }
             hash.update([255]);
             for column in 0..columns {
                 use rusqlite::types::ValueRef;
@@ -183,6 +202,7 @@ fn hidden_category(category: &str) -> DumpResult<(bool, bool)> {
 
 pub struct Census {
     db: Connection,
+    catalog: Vec<catalog::Member>,
 }
 
 impl Census {
@@ -230,6 +250,11 @@ impl Census {
             [],
             |r| r.get(0),
         )?;
+        for (i, member) in self.catalog.iter().enumerate() {
+            if fingerprint_schema(&self.db, &format!("part{i}"))? != member.hash {
+                return Err("Checksum della raccolta editoriale non corrispondente".into());
+            }
+        }
         if fingerprint(&self.db)? != expected {
             return Err("Checksum della raccolta non corrispondente".into());
         }
@@ -238,7 +263,7 @@ impl Census {
     pub fn open(path: &Path) -> DumpResult<Self> {
         Self::from_connection(Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?)
     }
 
@@ -246,11 +271,8 @@ impl Census {
     // Avoid SQLite locking and journal probes on Toolforge's network filesystem.
     // Reopen for each request so the next one sees any newly published inode.
     pub(crate) fn open_published(path: &Path) -> DumpResult<Self> {
-        let mut uri = reqwest::Url::from_file_path(std::path::absolute(path)?)
-            .map_err(|_| "Percorso della raccolta non valido")?;
-        uri.set_query(Some("immutable=1"));
         Self::from_connection(Connection::open_with_flags(
-            uri.as_str(),
+            immutable_uri(path)?.as_str(),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?)
     }
@@ -264,7 +286,8 @@ impl Census {
         if rule != RULE {
             return Err("Versione del database non supportata".into());
         }
-        Ok(Self { db })
+        let catalog = catalog::attach(&db)?;
+        Ok(Self { db, catalog })
     }
     pub fn identity(&self) -> DumpResult<Value> {
         self.json("SELECT data FROM publication WHERE key='identity'", [])
@@ -308,6 +331,13 @@ impl Census {
         )?;
         decode_page(data, id, title, orphan)
     }
+}
+
+fn immutable_uri(path: &Path) -> DumpResult<reqwest::Url> {
+    let mut uri = reqwest::Url::from_file_path(std::path::absolute(path)?)
+        .map_err(|_| "Percorso della raccolta non valido")?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    Ok(uri)
 }
 
 #[cfg(test)]
