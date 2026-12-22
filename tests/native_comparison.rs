@@ -398,6 +398,33 @@ fn matches(db: &Connection) -> Vec<(String, String, i64, i64, i64, i64)> {
 }
 
 #[test]
+fn matching_repairs_only_missing_or_stale_ordered_pairs() {
+    let w = Workspace::new();
+    let mut db = Connection::open("").unwrap();
+    comparison_schema(&db).unwrap();
+    w.stage(&mut db, &graph("vec", &[], 6));
+    w.stage(&mut db, &graph("lmo", &[(2, vec![1])], 6));
+    w.stage(&mut db, &graph("fr", &[(3, vec![1])], 6));
+    match_comparison(&mut db).unwrap();
+    let original_pairs = pairs(&db);
+    let original_matches = matches(&db);
+    let original_target = candidate(&db, "vec", 1);
+    db.execute_batch(
+        "UPDATE comparison_pairs SET local_identity='old' WHERE language='vec' AND reference='fr';
+         UPDATE comparison_pairs SET reference_identity='old' WHERE language='vec' AND reference='lmo';
+         DELETE FROM comparison_matches WHERE language='vec';
+         DELETE FROM comparison_pairs WHERE language='fr' AND reference='vec';
+         CREATE TRIGGER protect_valid_pairs BEFORE DELETE ON comparison_pairs
+         WHEN OLD.language!='vec' BEGIN SELECT RAISE(ABORT,'valid pair discarded'); END;",
+    )
+    .unwrap();
+    match_comparison(&mut db).unwrap();
+    assert_eq!(pairs(&db), original_pairs);
+    assert_eq!(matches(&db), original_matches);
+    assert_eq!(candidate(&db, "vec", 1), original_target);
+}
+
+#[test]
 fn persistent_cache_reuses_generations_and_invalidates_only_incident_graph_pairs() {
     let w = Workspace::new();
     let work = w.0.join("work");

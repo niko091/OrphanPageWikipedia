@@ -346,7 +346,7 @@ pub(super) fn comparison_blocks(
 pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()> {
     crate::runtime::phase("comparison.match", || {
         crate::runtime::check_cancelled()?;
-        use rusqlite::{params, OptionalExtension};
+        use rusqlite::params;
         use serde_json::{json, Value};
         use std::collections::BTreeMap;
         connection.execute_batch(
@@ -383,24 +383,38 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
             return Err("Identità della cache incomplete".into());
         }
         for (language, identity) in &identities {
-            let mut references = Vec::new();
-            for (other, reference) in &identities {
-                if other!=language && connection.query_row("SELECT local_identity,reference_identity FROM comparison_pairs WHERE language=? AND reference=?",params![language,other],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.as_ref()!=Some(&(identity.clone(),reference.clone())) {references.push(other.as_str());}
-            }
+            let references = {
+                let mut saved_query = connection.prepare_cached(
+                    "SELECT reference,reference_identity FROM comparison_pairs
+                     WHERE language=? AND local_identity=?",
+                )?;
+                let saved = saved_query
+                    .query_map(params![language, identity], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                identities
+                    .iter()
+                    .filter(|(other, reference)| {
+                        *other != language && saved.get(*other) != Some(*reference)
+                    })
+                    .map(|(other, _)| other.as_str())
+                    .collect::<Vec<_>>()
+            };
             if references.is_empty() {
                 continue;
             }
             let transaction = connection.transaction()?;
+            let mut delete_matches = transaction
+                .prepare("DELETE FROM comparison_matches WHERE language=? AND reference=?")?;
+            let mut delete_pairs = transaction
+                .prepare("DELETE FROM comparison_pairs WHERE language=? AND reference=?")?;
             for other in &references {
-                transaction.execute(
-                    "DELETE FROM comparison_matches WHERE language=? AND reference=?",
-                    params![language, other],
-                )?;
-                transaction.execute(
-                    "DELETE FROM comparison_pairs WHERE language=? AND reference=?",
-                    params![language, other],
-                )?;
+                delete_matches.execute(params![language, other])?;
+                delete_pairs.execute(params![language, other])?;
             }
+            drop(delete_matches);
+            drop(delete_pairs);
             let placeholders = std::iter::repeat_n("?", references.len())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -429,12 +443,12 @@ pub fn match_comparison(connection: &mut rusqlite::Connection) -> DumpResult<()>
                 Ok(count)
             })?;
             drop(insert);
+            let mut insert_pair =
+                transaction.prepare("INSERT INTO comparison_pairs VALUES(?,?,?,?)")?;
             for other in references {
-                transaction.execute(
-                    "INSERT INTO comparison_pairs VALUES(?,?,?,?)",
-                    params![language, other, identity, identities[other]],
-                )?;
+                insert_pair.execute(params![language, other, identity, identities[other]])?;
             }
+            drop(insert_pair);
             transaction.commit()?;
         }
         let provenance = wikis
