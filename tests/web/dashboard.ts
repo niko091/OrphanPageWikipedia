@@ -47,6 +47,7 @@ const moduleURL=(name:string)=>{
   return pathToFileURL(filename).href+'?v='+createHash('sha256').update(fs.readFileSync(filename)).digest('hex').slice(0,12);
 };
 const datasets=await import(moduleURL('datasets')) as typeof import('../../web/src/datasets.js');
+const {editionName}=await import(moduleURL('i18n')) as typeof import('../../web/src/i18n.js');
 const editorial=await import(moduleURL('editorial')) as typeof import('../../web/src/editorial.js');
 const profile=await import(moduleURL('profile')) as typeof import('../../web/src/profile.js');
 const requests:{url:string;signal?:AbortSignal|null}[]=[];
@@ -91,6 +92,17 @@ await test('static imports and page references fingerprint every production asse
       const digest=createHash('sha256').update(fs.readFileSync(path.join(root,'web/assets',match[1]))).digest('hex').slice(0,12);
       assert.equal(match[2],digest,match[1]);
     }
+  }
+});
+await test('edition labels preserve legacy Wikipedia language codes',()=>{
+  assert.equal(editionName('als','en'),'Alemannic');
+  assert.equal(editionName('nrm','it'),'Normanno');
+  assert.equal(editionName('roa-tara','it'),'Tarantino');
+  assert.equal(editionName('simple','en'),'Simple English');
+  assert.equal(editionName('zh-yue','en'),'Cantonese');
+  const {languages}=JSON.parse(fs.readFileSync(path.join(root,'config/languages.json'),'utf8')) as {languages:string[]};
+  for(const code of languages)for(const locale of ['en','it'] as const) {
+    assert.notEqual(editionName(code,locale),code.toUpperCase());
   }
 });
 await test('manifest requires relational storage and every operational resource',()=>{

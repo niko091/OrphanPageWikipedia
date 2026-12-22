@@ -115,11 +115,89 @@ body[data-page="creators"] .toolbar {
   justify-content: space-between;
 }
 
-label {
+label,.dataset-field {
   display: flex;
   gap: 8px;
   flex-direction: column;
   font-size: .85rem;
+}
+
+#dataset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--surface);
+  font-weight: 400;
+  text-align: start;
+}
+
+#dataset::after {
+  content: '';
+  flex: 0 0 .4rem;
+  height: .4rem;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+#dataset-picker {
+  width: min(27rem,calc(100% - 32px));
+  max-height: min(36rem,calc(100dvh - 32px));
+  padding: clamp(12px,4vw,24px);
+}
+
+#dataset-picker[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dataset-picker-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+#dataset-picker input {
+  font-size: 1rem;
+}
+
+.dataset-results {
+  list-style: none;
+  margin: 0;
+  padding: 3px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.dataset-results:empty {
+  display: none;
+}
+
+.dataset-results button {
+  width: 100%;
+  min-height: 44px;
+  border-color: transparent;
+  background: transparent;
+  font-weight: 400;
+  text-align: start;
+}
+
+.dataset-results button[aria-current="true"] {
+  background: var(--accent-surface);
+  color: var(--link);
+  font-weight: 600;
+}
+
+#dataset-picker p {
+  margin: 0;
+  color: var(--muted);
+}
+
+#dataset-picker p:empty {
+  position: absolute;
 }
 
 select,input,button {
@@ -1351,7 +1429,7 @@ dialog textarea:focus-visible {
   .toolbar {
     padding: 12px;
   }
-  .toolbar label,.list-controls label {
+  .toolbar > label,.toolbar > .dataset-field,.list-controls label {
     flex: 1 1 180px;
     min-width: 0;
   }

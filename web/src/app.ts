@@ -7,7 +7,7 @@ import {createCharts} from './charts.js';
 import type {PageObservation, Candidate, CandidateRecord, Dataset, ManifestEntry, Provider, CreatorRow, DashboardModule, DashboardSummaryData, RecentEdit, InterestReport} from './types.js';
 import {ARTICLE_INDEX_FIELDS} from './types.js';
 import {$, element, creatorsPage, connectionsPage, deorphanizePage} from './dom.js';
-import {t, number, readPreference, savePreference, uiLanguage, setUILanguage} from './i18n.js';
+import {t, number, readPreference, savePreference, uiLanguage, setUILanguage, editionName} from './i18n.js';
 import {validateDataset, readConnections, readSummary, validateManifest, canonicalJSON} from './datasets.js';
 import {isRecord,validEditorialRanking} from './validation.js';
 import {calculateReport, setCalculator} from './reports.js';
@@ -21,6 +21,8 @@ let publication='';
 let curvesLoading=false;
 const [,,routeLanguage,routePageID]=window.location.pathname.split('/');
 const datasetSection=deorphanizePage?'deorphanize':creatorsPage?'creators':'articles';
+let selectedLanguage='';
+let refreshLanguagePicker: (()=>void) | undefined;
 const llmProviders: Record<string, Provider> = {
   chatgpt:{name:'ChatGPT',url:'https://chatgpt.com/'},
   gemini:{name:'Gemini',url:'https://gemini.google.com/'},
@@ -52,11 +54,8 @@ function applyTranslations() {
   applyTheme();
   for(const node of document.querySelectorAll<HTMLElement>('[data-i18n]'))node.textContent=t(node.dataset.i18n!);
   for(const attr of ['placeholder','aria-label','title'])for(const node of document.querySelectorAll(`[data-i18n-${attr}]`))node.setAttribute(attr,t(node.getAttribute('data-i18n-'+attr)!));
-  if(deorphanizePage&&$('dataset'))for(const option of $('dataset')!.children) {
-    if((option as HTMLOptionElement).value==='')option.textContent=t('Seleziona le lingue');
-    if((option as HTMLOptionElement).value==='all')option.textContent=t('Tutte le lingue');
-  }
-  if(deorphanizePage&&datasetEntries.length&&$('dataset')!.value==='')$('status')!.textContent=t('Seleziona una lingua per visualizzare le voci orfane.');
+  refreshLanguagePicker?.();
+  if(deorphanizePage&&datasetEntries.length&&!selectedLanguage)$('status')!.textContent=t('Seleziona una lingua per visualizzare le voci orfane.');
   setVoteNotice(voteNotice);
 }
 
@@ -294,7 +293,7 @@ async function scoreProfile(edits: RecentEdit[], version: number) {
     {edits:number(report.total_edits),known:number(report.known_topic_edits),languages:languages.map(language=>language.toUpperCase()).join(', ')});
 }
 async function applyProfile() {
-  if(deorphanizePage&&(!$('dataset')!.value||document.body.dataset.loading==='true'))return;
+  if(deorphanizePage&&(!selectedLanguage||document.body.dataset.loading==='true'))return;
   const version=++profileRequestVersion;
   profileController.abort();profileController=new AbortController();
   const button=$('profile-apply')!;button.disabled=true;
@@ -541,7 +540,7 @@ function disableOrphanRatings() {
   for(const button of $('candidate-cards')?.querySelectorAll<HTMLButtonElement>('.candidate-vote-button')??[])button.disabled=true;
 }
 function candidateCards() {
-  if(!deorphanizePage||$('dataset')!.value==='')return;
+  if(!deorphanizePage||!selectedLanguage)return;
   if(databaseList('cards',candidateCards))return;
   const request=++cardRequestVersion;cardController.abort();cardController=new AbortController();
   const records=data.link_candidates;
@@ -658,14 +657,109 @@ function changeConnectionPage(offset: number) {
 }
 let datasetEntries: ManifestEntry[] = [];
 function languageEntries(language: string): ManifestEntry[] {return datasetEntries.filter(entry=>entry.language===language);}
+
+function installLanguagePicker(languages: string[]) {
+  const trigger=$('dataset')!;
+  const dialog=element('dialog');dialog.id='dataset-picker';
+  dialog.setAttribute('aria-labelledby','dataset-picker-title');
+  const heading=element('h2',t('Lingua di Wikipedia'));heading.id='dataset-picker-title';heading.dataset.i18n='Lingua di Wikipedia';
+  const close=element('button',t('Chiudi'));close.type='button';close.dataset.i18n='Chiudi';
+  const header=element('div',null,'dataset-picker-header');header.append(heading,close);
+  const search=element('input');search.type='search';search.autofocus=true;search.autocomplete='off';
+  const searchText=element('span',t('Cerca per nome o codice'));searchText.dataset.i18n='Cerca per nome o codice';
+  const label=element('label');label.append(searchText,search);
+  const results=element('ul',null,'dataset-results');
+  const empty=element('p');
+  empty.setAttribute('role','status');
+  dialog.append(header,label,results,empty);
+  document.body.append(dialog);
+  trigger.setAttribute('aria-controls',dialog.id);
+
+  const normalize=(text: string)=>text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+  const display=(code: string)=>{
+    if(code==='all')return t('Tutte le lingue');
+    const name=editionName(code), id=code.toUpperCase();
+    return name===id?id:`${name} - ${id}`;
+  };
+  const refreshTrigger=()=>{
+    $('dataset-value')!.textContent=selectedLanguage?display(selectedLanguage):t('Seleziona una lingua');
+  };
+  const choose=(code: string)=>{
+    dialog.close();
+    if(code===selectedLanguage)return;
+    selectedLanguage=code;
+    refreshTrigger();
+    refreshDateChoices($('dataset-date')?.value);
+    selectDataset();
+  };
+  const clear=element('button',t('Azzera selezione'));clear.type='button';clear.dataset.i18n='Azzera selezione';
+  if(deorphanizePage) {
+    dialog.append(clear);
+    clear.addEventListener('click',()=>choose(''));
+  }
+  const renderResults=()=>{
+    const query=normalize(search.value).trim();
+    const terms=query?query.split(/\s+/):[];
+    const priority=(code: string)=>query?(code===query?0:code.startsWith(query)?1:2):code==='all'?0:1;
+    const options=languages.map(code=>({
+      code,name:display(code),
+      keywords:normalize(code==='all'?'all languages tutte le lingue':`${editionName(code,'it')} ${editionName(code,'en')} ${code}`)
+    })).filter(({keywords})=>terms.every(term=>keywords.includes(term)));
+    const collator=new Intl.Collator(uiLanguage);
+    options.sort((a,b)=>priority(a.code)-priority(b.code)||collator.compare(a.name,b.name));
+    results.replaceChildren(...options.map(({code,name})=>{
+      const option=element('button',name);option.type='button';
+      if(code===selectedLanguage)option.setAttribute('aria-current','true');
+      option.addEventListener('click',()=>choose(code));
+      const row=element('li');row.append(option);return row;
+    }));
+    empty.textContent=options.length?'':t('Nessuna lingua trovata.');
+  };
+  refreshLanguagePicker=refreshTrigger;
+  refreshTrigger();
+  trigger.disabled=false;
+  trigger.addEventListener('click',()=>{
+    search.value='';
+    renderResults();
+    clear.hidden=!selectedLanguage;
+    dialog.showModal();
+    results.scrollTop=0;
+    results.querySelector('[aria-current="true"]')?.scrollIntoView({block:'nearest'});
+  });
+  close.addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('close',()=>trigger.focus({preventScroll:true}));
+  search.addEventListener('input',renderResults);
+  dialog.addEventListener('keydown',event=>{
+    if(event.isComposing)return;
+    if(event.key==='Escape') {
+      event.preventDefault();
+      dialog.close();
+      return;
+    }
+    const buttons=Array.from(results.querySelectorAll('button'));
+    if(event.target===search&&event.key==='Enter') {
+      event.preventDefault();
+      if(search.value.trim()&&buttons.length===1)buttons[0].click();
+      else buttons[0]?.focus();
+    } else if(event.key==='ArrowDown'||event.key==='ArrowUp') {
+      const index=buttons.findIndex(button=>button===event.target);
+      if(event.target!==search&&index<0)return;
+      event.preventDefault();
+      const next=index+(event.key==='ArrowDown'?1:-1);
+      if(next===-1)search.focus();
+      else buttons[next]?.focus();
+    }
+  });
+}
+
 function refreshDateChoices(preferred='latest') {
   const dates=$('dataset-date');if(!dates)return;
-  const available=[...new Set(languageEntries($('dataset')!.value).map(entry=>entry.date.slice(0,10)))].sort().reverse();
+  const available=[...new Set(languageEntries(selectedLanguage).map(entry=>entry.date.slice(0,10)))].sort().reverse();
   dates.replaceChildren(new Option(t('Ultima disponibile'),'latest'),...available.map(date=>new Option(date,date)));
   dates.value=available.includes(preferred)?preferred:'latest';
 }
 function selectedEntry(): ManifestEntry | undefined {
-  const choices=languageEntries($('dataset')!.value);
+  const choices=languageEntries(selectedLanguage);
   const date=$('dataset-date')?.value??'latest';
   return date==='latest'?choices[0]:choices.find(entry=>entry.date.startsWith(date));
 }
@@ -787,8 +881,7 @@ function refreshCategoryChoices() {
 }
 function renderDataset() {
   if(document.body.dataset.loading==='true')return;
-  if(deorphanizePage&&$('dataset')!.value==='')return;
-  if($('dataset')) for(const option of $('dataset')!.children)if((option as HTMLOptionElement).value==='all')option.textContent=t('Tutte le lingue');
+  if(deorphanizePage&&!selectedLanguage)return;
   if($('dataset-date'))$('dataset-date')!.children[0].textContent=t('Ultima disponibile');
   if($('creator-sort'))for(const child of $('creator-sort')!.children) {
     const option=child as HTMLOptionElement;
@@ -1023,18 +1116,11 @@ export const dashboardReady=(async()=>{
   }
   const languages=[...new Set(entries.map(entry=>entry.language))].filter(language=>!deorphanizePage||language!=='all').sort();
   if(!languages.length)throw new Error('Nessuna raccolta reale presente');
-  if(deorphanizePage)$('dataset')!.append(new Option(t('Seleziona le lingue'),''));
-  if(languages.includes('all'))$('dataset')!.append(new Option(t('Tutte le lingue'),'all'));
-  for(const language of languages)if(language!=='all')$('dataset')!.append(new Option(language.toUpperCase(),language));
-  $('dataset')!.value=deorphanizePage&&(!matching||matching.language==='all')?'':matching?.language??(languages.includes('all')?'all':languages[0]);
+  selectedLanguage=deorphanizePage&&(!matching||matching.language==='all')?'':matching?.language??(languages.includes('all')?'all':languages[0]);
+  installLanguagePicker(languages);
   refreshDateChoices();
-  $('dataset')!.addEventListener('change',()=>{
-    const previous=$('dataset-date')?.value??'latest';
-    refreshDateChoices(previous);
-    selectDataset();
-  });
   $('dataset-date')?.addEventListener('change',selectDataset);
-  if(deorphanizePage&&$('dataset')!.value==='') {
+  if(deorphanizePage&&!selectedLanguage) {
     clearLanguageSelection();return;
   }
   const initial=matching??selectedEntry();

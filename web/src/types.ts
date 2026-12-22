@@ -231,7 +231,7 @@ export interface UIElements {
   'creator_tenure_days-note': HTMLElement;
   'creators-empty': HTMLElement;
   'creators-link': HTMLAnchorElement;
-  'dataset': HTMLSelectElement;
+  'dataset': HTMLButtonElement;
   'dataset-date': HTMLSelectElement;
   'deorphanize-link': HTMLAnchorElement;
   'features-paper': HTMLElement;

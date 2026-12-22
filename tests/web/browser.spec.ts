@@ -191,30 +191,77 @@ test('deorphanize requires a language after aggregate navigation and preserves s
   for(const route of ['/articles/vec','/creators/vec']) {
     await open(page,site,route);
     await expect(page.locator('#dataset-date')).toBeVisible();
-    await expect(page.locator('#dataset option[value="all"]')).toHaveCount(1);
-    await page.locator('#dataset').selectOption('all');
+    await page.locator('#dataset').click();
+    await page.getByRole('dialog',{name:'Lingua di Wikipedia'}).getByRole('button',{name:'Tutte le lingue'}).click();
     await expect(page.locator('body')).toHaveAttribute('data-loading','false');
     await page.locator('#deorphanize-link').click();
     await expect(page).toHaveURL(`${site}/deorphanize`);
-    await expect(page.locator('#dataset')).toHaveValue('');
-    await expect(page.locator('#dataset option[value="all"]')).toHaveCount(0);
-    await expect(page.locator('#dataset option:checked')).toHaveText('Seleziona le lingue');
+    await expect(page.locator('#dataset')).toHaveText('Seleziona una lingua');
+    await page.locator('#dataset').click();
+    await expect(page.getByRole('dialog').getByRole('button',{name:'Tutte le lingue'})).toHaveCount(0);
+    await expect(page.getByRole('dialog').getByRole('button',{name:'Azzera selezione'})).toHaveCount(0);
+    await page.keyboard.press('Escape');
     await expect(page.locator('#candidate-cards .candidate-card')).toHaveCount(0);
     await expect(page.locator('#dataset-date')).toHaveCount(0);
     await expect(page.locator('[data-i18n="Data di estrazione"]')).toHaveCount(0);
     await page.locator('#ui-language-toggle').click();
-    await expect(page.locator('#dataset option:checked')).toHaveText('Select Languages');
+    await expect(page.locator('#dataset')).toHaveText('Select a language');
     await page.locator('#ui-language-toggle').click();
-    await page.locator('#dataset').selectOption('lmo');
+    await page.locator('#dataset').click();
+    await page.getByRole('dialog').getByRole('button',{name:'Lombardo - LMO'}).click();
     await expect(page.locator('body')).toHaveAttribute('data-loading','false');
     await expect(page).toHaveURL(`${site}/deorphanize/lmo`);
     await page.locator(route==='/articles/vec'?'#articles-link':'#creators-link').click();
-    await expect(page.locator('#dataset')).toHaveValue('lmo');
+    await expect(page.locator('#dataset')).toHaveText('Lombardo - LMO');
     await page.locator('#deorphanize-link').click();
-    await expect(page.locator('#dataset')).toHaveValue('lmo');
+    await expect(page.locator('#dataset')).toHaveText('Lombardo - LMO');
     await expect(page.locator('body')).toHaveAttribute('data-loading','false');
+    await page.locator('#dataset').click();
+    await page.getByRole('dialog').getByRole('button',{name:'Azzera selezione'}).click();
+    await expect(page).toHaveURL(`${site}/deorphanize`);
+    await expect(page.locator('#dataset')).toBeFocused();
+    await expect(page.locator('#candidate-cards .candidate-card')).toHaveCount(0);
   }
   expect(traffic.editorial).toEqual([]);
+});
+
+test('language picker searches names and codes and supports keyboard selection',async({page,site},testInfo)=>{
+  await open(page,site,'/articles/vec');
+  const trigger=page.locator('#dataset');
+  const dialog=page.getByRole('dialog',{name:'Lingua di Wikipedia'});
+  const search=dialog.getByRole('searchbox',{name:'Cerca per nome o codice'});
+  for(const [width,theme] of [[1280,'light'],[390,'dark']] as const) {
+    await page.setViewportSize({width,height:700});
+    await page.locator('html').evaluate((node,value)=>{node.dataset.theme=value;},theme);
+    await trigger.press('Enter');
+    await expect(search).toBeFocused();
+    await expect(dialog.getByRole('button',{name:'Veneto - VEC'})).toHaveAttribute('aria-current','true');
+    await dialog.screenshot({path:testInfo.outputPath(`language-picker-${width}-${theme}.png`)});
+    await search.fill('lingua inesistente');
+    await expect(dialog.getByRole('status')).toHaveText('Nessuna lingua trovata.');
+    await search.fill('lômbard LMO');
+    await expect(dialog.getByRole('button',{name:'Lombardo - LMO'})).toBeVisible();
+    await expect(dialog.getByRole('button',{name:'Veneto - VEC'})).toHaveCount(0);
+    const bounds=await dialog.boundingBox();assert(bounds);
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x+bounds.width).toBeLessThanOrEqual(width);
+    await search.press('Escape');
+    await expect(trigger).toBeFocused();
+    await expect(page).toHaveURL(`${site}/articles/vec`);
+  }
+  await trigger.click();
+  await search.fill('l');
+  await search.press('Enter');
+  await expect(dialog.getByRole('button',{name:'Lombardo - LMO'})).toBeFocused();
+  await expect(page).toHaveURL(`${site}/articles/vec`);
+  await page.keyboard.press('ArrowUp');
+  await expect(search).toBeFocused();
+  await search.fill('lmo');
+  await search.press('Enter');
+  await expect(page).toHaveURL(`${site}/articles/lmo`);
+  await expect(trigger).toHaveText('Lombardo - LMO');
+  await page.locator('#ui-language-toggle').click();
+  await expect(trigger).toHaveText('Lombard - LMO');
 });
 
 test('article chart references stay readable in both languages and themes',async({page,site},testInfo)=>{
@@ -284,7 +331,8 @@ test('creator chart references stay readable at desktop and mobile widths',async
 
 test('registration cohorts compare articles by local registration date',async({page,site},testInfo)=>{
   await open(page,site,'/creators/vec');
-  await page.locator('#dataset').selectOption('vec');
+  await page.locator('#dataset').click();
+  await page.getByRole('dialog').getByRole('button',{name:/ - VEC$/}).click();
   const chart=page.locator('#creator-registration-cohorts');
   const bars=chart.locator('svg rect');
   const periods=['2001–2005','2006–2010','2011–2015','2016–2020'];
