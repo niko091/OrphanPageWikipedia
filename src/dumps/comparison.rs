@@ -194,15 +194,16 @@ pub fn stage_comparison_graph(
         let ids = records.iter().map(|r| r.0).collect::<Vec<_>>();
         let (mapping, ambiguous) =
             crate::unique_items(&records.iter().map(|r| r.2.clone()).collect::<Vec<_>>());
+        let mut insert_item = transaction.prepare("INSERT INTO items VALUES(?,?,?)")?;
         for (item, position) in &mapping {
-            transaction.execute(
-                "INSERT INTO items VALUES(?,?,?)",
-                params![language, item, ids[*position]],
-            )?;
+            insert_item.execute(params![language, item, ids[*position]])?;
         }
+        drop(insert_item);
+        let mut insert_ambiguous = transaction.prepare("INSERT INTO ambiguous VALUES(?,?)")?;
         for item in ambiguous {
-            transaction.execute("INSERT INTO ambiguous VALUES(?,?)", params![language, item])?;
+            insert_ambiguous.execute(params![language, item])?;
         }
+        drop(insert_ambiguous);
         let imported = if bounded {
             Some(ImportedGraph::open(raw, options.work_dir, true)?)
         } else {
