@@ -859,6 +859,40 @@ fn rank_shortlists(db: &Connection) -> DumpResult<()> {
     Ok(())
 }
 
+fn mention_source_ids(
+    db: &Connection,
+    language: &str,
+    limit: usize,
+) -> DumpResult<Option<Vec<i64>>> {
+    let mut query =
+        db.prepare("SELECT DISTINCT source FROM support WHERE language=? ORDER BY source LIMIT ?")?;
+    let mut rows = query.query(params![language, limit + 1])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        if ids.len().is_multiple_of(16_384) {
+            crate::runtime::check_cancelled()?;
+        }
+        if ids.len() == limit {
+            return Ok(None);
+        }
+        ids.push(row.get(0)?);
+    }
+    Ok(Some(ids))
+}
+
+#[test]
+fn mention_filter_uses_all_distinct_local_sources_or_falls_back() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE support(language TEXT,source INTEGER,target INTEGER);
+         INSERT INTO support VALUES ('vec',9,1),('vec',9,2),('lmo',5,1),('vec',3,2);",
+    )
+    .unwrap();
+    assert_eq!(mention_source_ids(&db, "vec", 2).unwrap(), Some(vec![3, 9]));
+    assert_eq!(mention_source_ids(&db, "vec", 1).unwrap(), None);
+    assert_eq!(mention_source_ids(&db, "fr", 2).unwrap(), Some(vec![]));
+}
+
 fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> DumpResult<()> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM candidates WHERE language=?)",
@@ -877,6 +911,8 @@ fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> D
         return Ok(());
     };
     let metadata: Value = serde_json::from_str(&metadata)?;
+    // At most 4 MiB of IDs. Larger editions use the indexed lookup directly.
+    let source_ids = mention_source_ids(db, language, 524_288)?;
     let mut targets = db.prepare("SELECT c.target,p.title FROM support c JOIN pages p ON p.language=c.language AND p.id=c.target WHERE c.language=? AND c.source=? ORDER BY c.target")?;
     let mut update = db.prepare("UPDATE candidates SET data=json_set(data,'$.local_mention',json(?),'$.mention_revision',?) WHERE language=? AND source=? AND target=?")?;
     let syntax = regex::Regex::new(
@@ -891,6 +927,12 @@ fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> D
             .ok_or("Release XML mancante")?,
         required,
         |source, revision, text| {
+            if source_ids
+                .as_ref()
+                .is_some_and(|ids| ids.binary_search(&source).is_err())
+            {
+                return Ok(());
+            }
             let mut rows = targets.query(params![language, source])?;
             let Some(mut row) = rows.next()? else {
                 return Ok(());
