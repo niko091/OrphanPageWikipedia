@@ -724,6 +724,28 @@ fn incomplete_or_mixed_releases_never_replace_the_active_database_and_old_reader
 }
 
 #[test]
+fn unknown_reference_in_the_last_edge_prevents_publication() {
+    let w = Fixture::new("20261001");
+    w.publish();
+    let approved = fs::read(w.db()).unwrap();
+    let path = w.root.join(w.entries[0]["file"].as_str().unwrap());
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut raw = fs::read_to_string(&path).unwrap();
+    let key = r#""language":"lmo""#;
+    let last = raw.rfind(key).unwrap();
+    raw.replace_range(last..last + key.len(), r#""language":"xyz""#);
+    fs::write(&path, raw).unwrap();
+    // Keep the summary's size and timestamp valid to exercise the evidence check.
+    fs::File::open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let error = store::publish(&w.root, &w.db(), &json!({"test":true})).unwrap_err();
+    assert!(error.to_string().contains("lingua esterna"));
+    assert_eq!(fs::read(w.db()).unwrap(), approved);
+}
+
+#[test]
 fn stale_derived_indices_and_modified_database_content_are_detected() {
     let w = Fixture::new("20261001");
     w.publish();

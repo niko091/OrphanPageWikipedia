@@ -270,7 +270,8 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
             }
         }
         crate::runtime::check_cancelled()?;
-        tx.execute_batch("CREATE INDEX page_titles ON pages(language,title_fold,id);
+        tx.execute_batch(
+            "CREATE INDEX page_titles ON pages(language,title_fold,id);
             CREATE INDEX page_groups ON pages(language,orphan,title_fold,id);
             CREATE INDEX page_lengths ON pages(language,orphan,length,title_fold,id);
             CREATE INDEX page_dates ON pages(language,orphan,created,title_fold,id);
@@ -281,13 +282,21 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
             CREATE INDEX target_counts ON targets(language,count,id);
             CREATE INDEX creator_orphans ON creators(dataset,orphans,key);
             CREATE INDEX creator_articles ON creators(dataset,articles,key);
-            CREATE INDEX creator_totals ON creators(dataset,total,key);")?;
+            CREATE INDEX creator_totals ON creators(dataset,total,key);",
+        )?;
         let missing: u64 = tx.query_row("SELECT count(*) FROM pages p WHERE p.orphan=1 AND NOT EXISTS(SELECT 1 FROM targets t WHERE t.language=p.language AND t.id=p.id)", [], |r| r.get(0))?;
         if missing != 0 {
             return Err("Risultati del confronto mancanti per pagine orfane".into());
         }
-        let unknown: u64 = tx.query_row("SELECT COUNT(*) FROM evidence e WHERE NOT EXISTS(SELECT 1 FROM datasets d WHERE d.language=e.reference_language)",[],|r|r.get(0))?;
-        if unknown != 0 {
+        let unknown: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM (SELECT DISTINCT reference_language FROM evidence) e
+                WHERE NOT EXISTS(SELECT 1 FROM datasets d WHERE d.language=e.reference_language)
+             )",
+            [],
+            |r| r.get(0),
+        )?;
+        if unknown {
             return Err("Evidenze di una lingua esterna alla raccolta".into());
         }
         if languages.len() > 1 {
