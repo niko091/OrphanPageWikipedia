@@ -84,19 +84,7 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
             CREATE TABLE shortlists(language TEXT NOT NULL,target INTEGER NOT NULL,source INTEGER NOT NULL,position INTEGER NOT NULL,evidence_position INTEGER NOT NULL,
                 PRIMARY KEY(language,target,source),FOREIGN KEY(language,target,source) REFERENCES candidates(language,target,source)) WITHOUT ROWID;
             CREATE TABLE creators(dataset TEXT NOT NULL,key TEXT NOT NULL,key_fold TEXT NOT NULL,articles INTEGER,total INTEGER NOT NULL,
-                orphans INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(dataset,key)) WITHOUT ROWID;
-            CREATE INDEX page_titles ON pages(language,title_fold,id);
-            CREATE INDEX page_groups ON pages(language,orphan,title_fold,id);
-            CREATE INDEX page_lengths ON pages(language,orphan,length,title_fold,id);
-            CREATE INDEX page_dates ON pages(language,orphan,created,title_fold,id);
-            CREATE INDEX page_categories ON pages(language,category_fold,id);
-            CREATE INDEX page_global_titles ON pages(title_fold,title,id,language);
-            CREATE INDEX page_global_groups ON pages(orphan,title_fold,title,id,language);
-            CREATE INDEX topic_labels ON topics(label,language,page_id);
-            CREATE INDEX target_counts ON targets(language,count,id);
-            CREATE INDEX creator_orphans ON creators(dataset,orphans,key);
-            CREATE INDEX creator_articles ON creators(dataset,articles,key);
-            CREATE INDEX creator_totals ON creators(dataset,total,key);")?;
+                orphans INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(dataset,key)) WITHOUT ROWID;")?;
         let tx = db.transaction()?;
         tx.execute_batch("CREATE TEMP TABLE support(language TEXT,target INTEGER,source INTEGER,editions INTEGER,first_edge INTEGER,PRIMARY KEY(language,source,target)) WITHOUT ROWID")?;
         let mut manifest = Vec::new();
@@ -281,6 +269,19 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
                 })?;
             }
         }
+        crate::runtime::check_cancelled()?;
+        tx.execute_batch("CREATE INDEX page_titles ON pages(language,title_fold,id);
+            CREATE INDEX page_groups ON pages(language,orphan,title_fold,id);
+            CREATE INDEX page_lengths ON pages(language,orphan,length,title_fold,id);
+            CREATE INDEX page_dates ON pages(language,orphan,created,title_fold,id);
+            CREATE INDEX page_categories ON pages(language,category_fold,id);
+            CREATE INDEX page_global_titles ON pages(title_fold,title,id,language);
+            CREATE INDEX page_global_groups ON pages(orphan,title_fold,title,id,language);
+            CREATE INDEX topic_labels ON topics(label,language,page_id);
+            CREATE INDEX target_counts ON targets(language,count,id);
+            CREATE INDEX creator_orphans ON creators(dataset,orphans,key);
+            CREATE INDEX creator_articles ON creators(dataset,articles,key);
+            CREATE INDEX creator_totals ON creators(dataset,total,key);")?;
         let missing: u64 = tx.query_row("SELECT count(*) FROM pages p WHERE p.orphan=1 AND NOT EXISTS(SELECT 1 FROM targets t WHERE t.language=p.language AND t.id=p.id)", [], |r| r.get(0))?;
         if missing != 0 {
             return Err("Risultati del confronto mancanti per pagine orfane".into());
