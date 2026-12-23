@@ -130,6 +130,7 @@ label,.dataset-field {
   background: var(--surface);
   font-weight: 400;
   text-align: start;
+  white-space: nowrap;
 }
 
 #dataset::after {
