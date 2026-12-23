@@ -402,8 +402,8 @@ export function t(text: string, values: Record<string, string | number | undefin
 }
 export function savePreference(key: string, value: string) {
   try {window.localStorage.setItem(key,value);} catch { /* Preferences still work without storage. */ }
-export function setUILanguage(value: 'it' | 'en'): void {uiLanguage=value;}
 }
+export function setUILanguage(value: 'it' | 'en'): void {uiLanguage=value;}
 
 const editionNames = {
   en: new Intl.DisplayNames('en', {type:'language',fallback:'none'}),
