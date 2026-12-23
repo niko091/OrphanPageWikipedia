@@ -10,7 +10,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -228,11 +228,15 @@ pub fn with_tracing<T>(settings: Option<TraceSettings>, work: impl FnOnce() -> T
 }
 
 fn emit(path: &Path, value: &Value) {
+    static WRITER: Mutex<()> = Mutex::new(());
     let Ok(mut bytes) = serde_json::to_vec(value) else {
         return;
     };
     bytes.push(b'\n');
     // Diagnostic errors never change collection, reuse or publication decisions.
+    let Ok(_writer) = WRITER.lock() else {
+        return;
+    };
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(&bytes);
     }

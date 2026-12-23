@@ -273,6 +273,94 @@ fn verified_manifests_match_python_fields_and_reuse_existing_approved_bytes() {
 }
 
 #[test]
+fn history_partition_verification_keeps_file_identities_and_parent_spans() {
+    use orphanwiki::runtime::{phase, with_tracing, TraceSettings};
+
+    let workspace = Workspace::new();
+    let base = format!("{DUMP_BASE}/other/mediawiki_history/2026-09/vecwiki/");
+    let partitions = (1..=5)
+        .map(|month| {
+            (
+                format!("2026-09.vecwiki.2025-{month:02}.tsv.bz2"),
+                compress(format!("History partition {month}").as_bytes()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let listing = partitions
+        .iter()
+        .map(|(name, _)| format!("<a href=\"{name}\">{name}</a>"))
+        .collect::<String>();
+    let mut replies = metadata(&[]);
+    replies.truncate(1);
+    replies.push(Reply::get(&base, listing.as_bytes()));
+    replies.extend(
+        partitions
+            .iter()
+            .map(|(name, body)| Reply::head(&format!("{base}{name}"), body.len())),
+    );
+    let mut sql_downloads = downloads(&[]);
+    sql_downloads.pop();
+    replies.extend(sql_downloads);
+    replies.extend(
+        partitions
+            .iter()
+            .map(|(name, body)| Reply::get(&format!("{base}{name}"), body)),
+    );
+    let (http, queue) = Fixture::new(replies);
+    let trace_path = workspace.0.join("download.spans.jsonl");
+    let manifest = with_tracing(
+        Some(TraceSettings {
+            file: trace_path.clone(),
+            run_id: "history-fixture".into(),
+            parent_id: None,
+        }),
+        || {
+            phase("fixture.fetch", || {
+                DumpClient::new(http).fetch_dumps(
+                    &[("vec".into(), "vecwiki".into())],
+                    "20261001",
+                    "2026-09",
+                    &workspace.0,
+                    false,
+                )
+            })
+        },
+    )
+    .unwrap();
+    assert!(queue.borrow().is_empty());
+    let spans = fs::read_to_string(trace_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let parent = &spans[0]["span_id"];
+    let verified = spans
+        .iter()
+        .filter(|span| span["name"] == "download.bzip2_integrity" && span["event"] == "span_end")
+        .collect::<Vec<_>>();
+    assert_eq!(verified.len(), partitions.len());
+    for (name, body) in partitions {
+        let record = &manifest[0]["files"][&name];
+        assert_eq!(record["bytes"], body.len());
+        assert_eq!(record["sha256_local"], sha256(&body));
+        let integrity = verified
+            .iter()
+            .find(|span| span["archive"] == name)
+            .unwrap();
+        assert_eq!(&integrity["parent_id"], parent);
+        assert_eq!(integrity["status"], "completed");
+        assert_eq!(integrity["bytes"], body.len());
+        for operation in ["download.transfer", "download.sync"] {
+            assert!(spans.iter().any(|span| {
+                span["name"] == operation
+                    && span["archive"] == name
+                    && span["status"] == "completed"
+            }));
+        }
+    }
+}
+
+#[test]
 fn mirror_files_are_verified_in_place_and_never_downloaded() {
     let workspace = Workspace::new();
     let mirror = workspace.0.join("mirror");

@@ -313,27 +313,37 @@ impl<T: DumpHttp> DumpClient<T> {
                 .truncate(!resumed)
                 .open(&partial)
                 .map_err(|error| error.to_string())?;
-            let mut received = if resumed { offset } else { 0 };
-            let mut buffer = vec![0; 1024 * 1024];
-            loop {
-                crate::runtime::check_cancelled()?;
-                let count = response
-                    .body
-                    .read(&mut buffer)
-                    .map_err(|error| error.to_string())?;
-                if count == 0 {
-                    break;
-                }
-                received = received
-                    .checked_add(count as u64)
-                    .ok_or("Dimensione download fuori intervallo")?;
-                if received > expected_size {
-                    return Err(format!("Download oltre la dimensione attesa: {name}"));
-                }
-                file.write_all(&buffer[..count])
-                    .map_err(|error| error.to_string())?;
-            }
-            file.sync_all().map_err(|error| error.to_string())?;
+            let received =
+                crate::runtime::phase("download.transfer", || -> Result<u64, String> {
+                    crate::runtime::phase_tag("archive", json!(name));
+                    let start = if resumed { offset } else { 0 };
+                    let mut received = start;
+                    let mut buffer = vec![0; 1024 * 1024];
+                    loop {
+                        crate::runtime::check_cancelled()?;
+                        let count = response
+                            .body
+                            .read(&mut buffer)
+                            .map_err(|error| error.to_string())?;
+                        if count == 0 {
+                            break;
+                        }
+                        received = received
+                            .checked_add(count as u64)
+                            .ok_or("Dimensione download fuori intervallo")?;
+                        if received > expected_size {
+                            return Err(format!("Download oltre la dimensione attesa: {name}"));
+                        }
+                        file.write_all(&buffer[..count])
+                            .map_err(|error| error.to_string())?;
+                    }
+                    crate::runtime::phase_counts(None, Some(received - start));
+                    Ok(received)
+                })?;
+            crate::runtime::phase("download.sync", || {
+                crate::runtime::phase_tag("archive", json!(name));
+                file.sync_all().map_err(|error| error.to_string())
+            })?;
             drop(file);
             if received != expected_size {
                 return Err(format!("Download incompleto: {name}"));
@@ -507,10 +517,28 @@ impl<T: DumpHttp> DumpClient<T> {
 
     pub fn verify_bzip2(path: &std::path::Path) -> Result<(), String> {
         crate::runtime::phase("download.bzip2_integrity", || {
+            use std::io::{BufReader, Read};
             crate::runtime::check_cancelled()?;
+            crate::runtime::phase_tag(
+                "archive",
+                serde_json::json!(path.file_name().map(std::ffi::OsStr::to_string_lossy)),
+            );
             let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-            let mut stream = bzip2::read::MultiBzDecoder::new(file);
-            std::io::copy(&mut stream, &mut std::io::sink()).map_err(|error| error.to_string())?;
+            let compressed_bytes = file.metadata().map_err(|error| error.to_string())?.len();
+            let mut stream =
+                bzip2::bufread::MultiBzDecoder::new(BufReader::with_capacity(1024 * 1024, file));
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                crate::runtime::check_cancelled()?;
+                if stream
+                    .read(&mut buffer)
+                    .map_err(|error| error.to_string())?
+                    == 0
+                {
+                    break;
+                }
+            }
+            crate::runtime::phase_counts(None, Some(compressed_bytes));
             Ok(())
         })
     }
@@ -629,26 +657,57 @@ impl<T: DumpHttp> DumpClient<T> {
                 records.insert(table.into(), record);
                 println!("VERIFIED {database} dump: {name}");
             }
-            for (name, url, size) in histories {
-                let path = root.join(database).join(history_release).join(name);
-                let (mut checksum, source) = self.acquire(&url, &path, size, None, None)?;
-                if Self::verify_bzip2(&source).is_err() {
-                    if self.mirror.is_some() {
-                        return Err(format!(
-                            "Archivio History non valido nel mirror: {}",
-                            source.display()
-                        ));
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+                .min(histories.len());
+            println!("{language}: verifying History with up to {workers} local workers");
+            let history_dir = root.join(database).join(history_release);
+            let tracing = crate::runtime::child_trace_settings();
+            for batch in histories.chunks(workers) {
+                std::thread::scope(|scope| {
+                    let mut pending = Vec::with_capacity(batch.len());
+                    // Keep the HTTP client on this thread. Independent local archives can
+                    // be decoded while the next file is acquired.
+                    for &(name, ref url, size) in batch {
+                        let path = history_dir.join(name);
+                        let (checksum, source) = self.acquire(url, &path, size, None, None)?;
+                        let archive = source.clone();
+                        let tracing = tracing.clone();
+                        let verification = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                crate::runtime::with_tracing(tracing, || {
+                                    Self::verify_bzip2(&archive)
+                                })
+                            })
+                            .map_err(|error| error.to_string())?;
+                        pending.push((name, url, size, path, checksum, source, verification));
                     }
-                    Self::remove_if_present(&path)?;
-                    checksum = self.fetch(&url, &path, size, None, None)?;
-                    Self::verify_bzip2(&path)?;
-                }
-                let mut record = json!({"path":source.canonicalize().map_err(|error| error.to_string())?,"bytes":size,"sha256_local":checksum,"checksum_scope":"local_only"});
-                if self.mirror.is_some() {
-                    record["mirror"] = json!(true);
-                }
-                records.insert(name.clone(), record);
-                println!("VERIFIED {database} dump: {name}");
+                    for (name, url, size, path, mut checksum, source, verification) in pending {
+                        let result = verification.join().map_err(|_| {
+                            format!("Verifica History interrotta in modo imprevisto: {name}")
+                        })?;
+                        if result.is_err() {
+                            crate::runtime::check_cancelled()?;
+                            if self.mirror.is_some() {
+                                return Err(format!(
+                                    "Archivio History non valido nel mirror: {}",
+                                    source.display()
+                                ));
+                            }
+                            Self::remove_if_present(&path)?;
+                            checksum = self.fetch(url, &path, size, None, None)?;
+                            Self::verify_bzip2(&path)?;
+                        }
+                        let mut record = json!({"path":source.canonicalize().map_err(|error| error.to_string())?,"bytes":size,"sha256_local":checksum,"checksum_scope":"local_only"});
+                        if self.mirror.is_some() {
+                            record["mirror"] = json!(true);
+                        }
+                        records.insert(name.clone(), record);
+                        println!("VERIFIED {database} dump: {name}");
+                    }
+                    Ok::<_, String>(())
+                })?;
             }
             let manifest = json!({"language":language,"database":database,"sql_release":sql_release,"history_release":history_release,"sql_status_url":status_url,"history_index_url":history_url,"files":records});
             let destination = root
