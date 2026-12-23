@@ -30,6 +30,19 @@ pub(super) const COLLECTION_SCHEMA: &str = "PRAGMA page_size=4096; PRAGMA cache_
             CREATE TABLE creators(dataset TEXT NOT NULL,key TEXT NOT NULL,key_fold TEXT NOT NULL,articles INTEGER,total INTEGER NOT NULL,
                 orphans INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(dataset,key)) WITHOUT ROWID;";
 
+const COLLECTION_INDEXES: &str = "CREATE INDEX page_titles ON pages(language,title_fold,id);
+            CREATE INDEX page_groups ON pages(language,orphan,title_fold,id);
+            CREATE INDEX page_lengths ON pages(language,orphan,length,title_fold,id);
+            CREATE INDEX page_dates ON pages(language,orphan,created,title_fold,id);
+            CREATE INDEX page_categories ON pages(language,category_fold,id);
+            CREATE INDEX page_global_titles ON pages(title_fold,title,id,language);
+            CREATE INDEX page_global_groups ON pages(orphan,title_fold,title,id,language);
+            CREATE INDEX topic_labels ON topics(label,language,page_id);
+            CREATE INDEX target_counts ON targets(language,count,id);
+            CREATE INDEX creator_orphans ON creators(dataset,orphans,key);
+            CREATE INDEX creator_articles ON creators(dataset,articles,key);
+            CREATE INDEX creator_totals ON creators(dataset,total,key);";
+
 pub(super) fn publication_lock(destination: &Path) -> DumpResult<File> {
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -51,7 +64,11 @@ pub(super) fn verify_and_close(db: Connection) -> DumpResult<()> {
     Ok(())
 }
 
-pub(super) fn install_collection(temporary: &Path, destination: &Path, parent: &Path) -> DumpResult<()> {
+pub(super) fn install_collection(
+    temporary: &Path,
+    destination: &Path,
+    parent: &Path,
+) -> DumpResult<()> {
     File::open(temporary)?.sync_all()?;
     crate::runtime::check_cancelled()?;
     std::fs::rename(temporary, destination)?;
@@ -272,20 +289,7 @@ pub fn publish(folder: &Path, destination: &Path, identity: &Value) -> DumpResul
             }
         }
         crate::runtime::check_cancelled()?;
-        tx.execute_batch(
-            "CREATE INDEX page_titles ON pages(language,title_fold,id);
-            CREATE INDEX page_groups ON pages(language,orphan,title_fold,id);
-            CREATE INDEX page_lengths ON pages(language,orphan,length,title_fold,id);
-            CREATE INDEX page_dates ON pages(language,orphan,created,title_fold,id);
-            CREATE INDEX page_categories ON pages(language,category_fold,id);
-            CREATE INDEX page_global_titles ON pages(title_fold,title,id,language);
-            CREATE INDEX page_global_groups ON pages(orphan,title_fold,title,id,language);
-            CREATE INDEX topic_labels ON topics(label,language,page_id);
-            CREATE INDEX target_counts ON targets(language,count,id);
-            CREATE INDEX creator_orphans ON creators(dataset,orphans,key);
-            CREATE INDEX creator_articles ON creators(dataset,articles,key);
-            CREATE INDEX creator_totals ON creators(dataset,total,key);",
-        )?;
+        tx.execute_batch(COLLECTION_INDEXES)?;
         let missing: u64 = tx.query_row("SELECT count(*) FROM pages p WHERE p.orphan=1 AND NOT EXISTS(SELECT 1 FROM targets t WHERE t.language=p.language AND t.id=p.id)", [], |r| r.get(0))?;
         if missing != 0 {
             return Err("Risultati del confronto mancanti per pagine orfane".into());
@@ -390,6 +394,130 @@ fn registration_summary_updates(census: &Census) -> DumpResult<Vec<(String, Stri
     Ok(updates)
 }
 
+/// Build a new site database from the immutable, verified research census.
+pub fn publish_editorial_copy(source: &Path, destination: &Path) -> DumpResult<()> {
+    if destination.extension().and_then(|s| s.to_str()) != Some("sqlite") {
+        return Err("Il database deve avere estensione .sqlite".into());
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let _lock = publication_lock(destination)?;
+    if destination.symlink_metadata().is_ok() {
+        return Err("La copia editoriale richiede un nuovo percorso".into());
+    }
+    let census = Census::open_published(source)?;
+    census.verify_metadata()?;
+    let mut identity = census.identity()?;
+    if identity["compact_for_editorial"] == true {
+        return Err("La copia editoriale richiede il censimento completo".into());
+    }
+    let checksum = census.publication_hash()?;
+    identity["compact_for_editorial"] = json!(true);
+    identity["source_integrity_sha256"] = json!(checksum);
+    let mut manifest = census.manifest()?;
+    for entry in manifest.as_array_mut().ok_or("Manifest non valido")? {
+        let fields = entry.as_object_mut().ok_or("Manifest non valido")?;
+        fields.insert("explorers".into(), json!(false));
+        for field in ["articles_file", "creator_index_file"] {
+            fields.remove(field);
+        }
+    }
+    let temporary = parent.join(format!(".editorial-{}.sqlite", crate::runtime::unique_id()));
+    File::create_new(&temporary)?;
+    let result = (|| -> DumpResult<()> {
+        let mut db = Connection::open_with_flags(
+            &temporary,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.execute_batch(COLLECTION_SCHEMA)?;
+        // A failed build never publishes this private database.
+        db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF")?;
+        let source_uri = immutable_uri(source)?;
+        db.execute("ATTACH DATABASE ? AS source", [source_uri.as_str()])?;
+        let attached_checksum: String = db.query_row(
+            "SELECT data FROM source.publication WHERE key='integrity_sha256'",
+            [],
+            |r| r.get(0),
+        )?;
+        eprintln!("Verifica del censimento di origine");
+        if attached_checksum != checksum || fingerprint_schema(&db, "source")? != checksum {
+            return Err("Checksum della raccolta di origine non corrispondente".into());
+        }
+
+        eprintln!("Copia di report, voci editoriali e fonti");
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO datasets SELECT * FROM source.datasets;
+             INSERT INTO provenance SELECT * FROM source.provenance;
+             INSERT INTO documents SELECT * FROM source.documents WHERE path!='manifest.json';
+             INSERT INTO texts SELECT * FROM source.texts ORDER BY id;
+             CREATE TEMP TABLE candidate_sources(language TEXT,id INTEGER,PRIMARY KEY(language,id)) WITHOUT ROWID;
+             INSERT OR IGNORE INTO candidate_sources SELECT language,source FROM source.candidates;
+             INSERT INTO pages
+               SELECT p.language,p.id,0,
+                 CASE WHEN p.orphan=1 THEN p.title ELSE '' END,
+                 CASE WHEN p.orphan=1 THEN p.title_fold ELSE '' END,p.orphan,
+                 CASE WHEN p.orphan=1 OR c.id IS NOT NULL THEN p.category END,
+                 CASE WHEN p.orphan=1 THEN p.category_fold END,
+                 CASE WHEN p.orphan=1 THEN p.special ELSE 0 END,
+                 CASE WHEN p.orphan=1 THEN p.redirect ELSE 0 END,
+                 CASE WHEN p.orphan=1 THEN p.length END,CASE WHEN p.orphan=1 THEN p.created END,
+                 p.topic_status,
+                 CASE WHEN p.orphan=1 THEN json_object('category',p.category,'length_bytes',p.length,
+                   'created_at',json_extract(p.data,'$.created_at'),'topic_status',p.topic_status,
+                   'topic_labels',json_extract(p.data,'$.topic_labels'))
+                 ELSE json_object('topic_status',p.topic_status,'topic_labels',json_extract(p.data,'$.topic_labels')) END
+               FROM source.pages p LEFT JOIN candidate_sources c ON (p.language,p.id)=(c.language,c.id)
+               ORDER BY p.language,p.id;
+             DROP TABLE candidate_sources;
+             INSERT INTO topics SELECT x.* FROM source.topics x
+                JOIN pages p ON (x.language,x.page_id)=(p.language,p.id) WHERE p.orphan=1
+                ORDER BY x.language,x.page_id,x.label;
+             INSERT INTO targets SELECT * FROM source.targets;",
+        )?;
+        crate::runtime::check_cancelled()?;
+        eprintln!("Copia di tutte le candidate e delle evidenze");
+        tx.execute_batch(
+            "INSERT INTO candidates SELECT * FROM source.candidates;
+             INSERT INTO evidence SELECT * FROM source.evidence;
+             INSERT INTO shortlists SELECT * FROM source.shortlists;
+             CREATE INDEX page_groups ON pages(language,title_fold,id) WHERE orphan=1;
+             CREATE INDEX page_lengths ON pages(language,length,title_fold,id) WHERE orphan=1;
+             CREATE INDEX page_dates ON pages(language,created,title_fold,id) WHERE orphan=1;
+             CREATE INDEX page_global_groups ON pages(title_fold,title,id,language) WHERE orphan=1;
+             CREATE INDEX target_counts ON targets(language,count,id);",
+        )?;
+        tx.execute(
+            "INSERT INTO documents VALUES('manifest.json',?)",
+            [encode(&manifest)?],
+        )?;
+        tx.execute("INSERT INTO publication VALUES('rule',?)", [RULE])?;
+        tx.execute(
+            "INSERT INTO publication VALUES('identity',?)",
+            [encode(&identity)?],
+        )?;
+        tx.commit()?;
+        db.execute_batch(
+            "DETACH DATABASE source; ANALYZE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL",
+        )?;
+        eprintln!("Verifica della copia editoriale");
+        let checksum = fingerprint(&db)?;
+        db.execute(
+            "INSERT INTO publication VALUES('integrity_sha256',?)",
+            [checksum],
+        )?;
+        verify_and_close(db)?;
+        install_collection(&temporary, destination, parent)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 /// Prepare the missing or changed chart reports from an approved local census.
 /// The old database remains accessible, including to readers with open handles.
 pub fn refresh_registration_cohorts(destination: &Path) -> DumpResult<Option<PathBuf>> {
@@ -400,6 +528,9 @@ pub fn refresh_registration_cohorts(destination: &Path) -> DumpResult<Option<Pat
     let _lock = publication_lock(&destination)?;
     let census = Census::open(&destination)?;
     census.verify_metadata()?;
+    if census.identity()?["compact_for_editorial"] == true {
+        return Err("Il ricalcolo dei lustri richiede il censimento completo".into());
+    }
     census.verify()?;
     let updates = registration_summary_updates(&census)?;
     if updates.is_empty() {

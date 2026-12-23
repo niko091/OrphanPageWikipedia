@@ -53,6 +53,15 @@ impl Invocation {
                 .collect::<Vec<_>>();
             orphanwiki::store::publish_editorial_catalog(&pairs, &self.root.join(path))
                 .map_err(|error| error.to_string())?;
+        } else if let Some(path) = self.args.get_one::<String>("editorial-copy") {
+            let source = destination.map_or_else(
+                || folder.join("collection.sqlite"),
+                |path| self.root.join(path),
+            );
+            let copy = self.root.join(path);
+            orphanwiki::store::publish_editorial_copy(&source, &copy)
+                .map_err(|error| error.to_string())?;
+            println!("Copia editoriale pubblicata in {}", copy.display());
         } else if self.args.get_flag("refresh-registration-cohorts") {
             let database = destination.map_or_else(
                 || folder.join("collection.sqlite"),

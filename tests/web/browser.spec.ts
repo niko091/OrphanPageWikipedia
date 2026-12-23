@@ -1109,6 +1109,28 @@ test('mobile layout, keyboard controls and Escape cleanup', async ({page, site},
   await expect(fix).toBeFocused();
 });
 
+test('editorial publications show charts without requesting the explorers',async({page,site})=>{
+  await page.route('**/data/manifest.json',async route=>{
+    const response=await route.fetch();
+    const entries: unknown=await response.json();
+    assert(Array.isArray(entries));
+    await route.fulfill({response,json:entries.map(entry=>({...entry,explorers:false}))});
+  });
+  const queries: unknown[]=[];
+  page.on('request',request=>{
+    if(new URL(request.url()).pathname==='/api/pages')queries.push(request.postDataJSON());
+  });
+  for(const [route,section] of [['/articles/vec','#article-explorer'],['/creators/vec','#creator-explorer']]) {
+    await open(page,site,route);
+    await expect(page.locator('#metrics .metric')).toHaveCount(4);
+    await expect(page.locator(section)).toBeHidden();
+  }
+  expect(queries).toEqual([]);
+  await open(page,site,'/deorphanize/vec');
+  await expect(page.locator('#candidate-cards .candidate-card')).toHaveCount(16);
+  expect(queries.some(value=>record(value)&&value.kind==='cards')).toBe(true);
+});
+
 test('database alone serves paginated articles, creators and cards on desktop and mobile',async({page,site,traffic},testInfo)=>{
     const resources:string[]=[],queries:unknown[]=[];
     page.on('request',request=>{

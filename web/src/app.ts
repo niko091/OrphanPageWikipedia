@@ -330,7 +330,7 @@ function articleLabels(page: PageObservation): string[] {
   return names.length?names:[t('Nessun tema sopra soglia')];
 }
 function articleList() {
-  if(!$('article-rows')!)return;
+  if(!$('article-rows')!||document.getElementById('article-explorer')?.hidden)return;
   if(databaseList('articles',articleList))return;
   const visible=data.pages;
   const box=$('article-rows')!;box.replaceChildren();
@@ -348,7 +348,7 @@ function creatorListInfo(total: number,shown: number): string {
     {n:number(total),shown:number(shown)}):t('Dati sui creatori non disponibili per questa raccolta.');
 }
 function creatorList() {
-  if(!$('creator-rows')!)return;
+  if(!$('creator-rows')!||document.getElementById('creator-explorer')?.hidden)return;
   if(databaseList('creators',creatorList))return;
   const articlesHeading=document.getElementById('creator-articles-heading');
   if(articlesHeading)articlesHeading.hidden=creatorMode()==='history';
@@ -836,6 +836,10 @@ async function load(entry: ManifestEntry, guestVote?: GuestVote) {
     if(version!==loadVersion)return;
     precomputed=summary;
     data=detail??{metadata:summary.metadata,pages:[],link_candidates:{}};
+    for(const id of ['article-explorer','creator-explorer']) {
+      const section=document.getElementById(id);
+      if(section)section.hidden=entry.explorers===false;
+    }
   } catch(error) {
     if(signal.aborted||version!==loadVersion)return;
     throw error;

@@ -685,6 +685,76 @@ fn relational_queries_preserve_full_census_missing_values_filters_and_every_edge
 }
 
 #[test]
+fn editorial_copy_keeps_reports_cards_profiles_and_full_evidence() {
+    let w = Fixture::with_categories("20261001", &[(101, "Disambigua")]);
+    w.publish();
+    let original = fs::read(w.db()).unwrap();
+    let path = w.root.join("editorial.sqlite");
+    let run = Command::new(env!("CARGO_BIN_EXE_orphanwiki"))
+        .arg("--repo-root")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["dashboard", "--collection-database"])
+        .arg(w.db())
+        .arg("--editorial-copy")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(fs::read(w.db()).unwrap(), original);
+
+    let full = Census::open(&w.db()).unwrap();
+    let copy = Census::open(&path).unwrap();
+    copy.verify_metadata().unwrap();
+    copy.verify().unwrap();
+    assert!(copy
+        .manifest()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["explorers"] == false && entry.get("creator_index_file").is_none()));
+    for kind in ["articles", "creators"] {
+        assert!(copy.query(&w.request(kind), &[]).is_err());
+    }
+
+    let entry = &w.entries[0];
+    for key in ["summary_file", "connections_metadata_file"] {
+        let name = entry[key].as_str().unwrap();
+        assert_eq!(copy.resource(name).unwrap(), full.resource(name).unwrap());
+    }
+    let topics = format!("{}/0.json", entry["profile_topics_dir"].as_str().unwrap());
+    assert_eq!(
+        copy.resource(&topics).unwrap(),
+        full.resource(&topics).unwrap()
+    );
+    let detail = format!("{}/1.json", entry["connections_dir"].as_str().unwrap());
+    let before = full.resource(&detail).unwrap();
+    let after = copy.resource(&detail).unwrap();
+    assert_eq!(after["link_candidates"], before["link_candidates"]);
+    assert_eq!(
+        after["link_candidates"]["1"]["candidates"][0]["category"],
+        "Disambigua"
+    );
+    assert!(after["pages"][0].get("history_creator_key").is_none());
+    let mut cards = w.request("cards");
+    cards.order = "personalized".into();
+    cards.edits = vec![json!({"language":"vec","topic_labels":["Culture.Media.Music"]})];
+    let closed = [("vec".into(), 1, 101), ("vec".into(), 1, 102)];
+    let before = full.query(&cards, &closed).unwrap();
+    let after = copy.query(&cards, &closed).unwrap();
+    for key in ["total", "link_candidates", "card_transports"] {
+        assert_eq!(after[key], before[key]);
+    }
+    assert!(store::publish_editorial_copy(&w.db(), &path).is_err());
+    assert!(store::publish_editorial_copy(&w.db(), &w.db()).is_err());
+    assert!(store::refresh_registration_cohorts(&path).is_err());
+}
+
+#[test]
 fn incomplete_or_mixed_releases_never_replace_the_active_database_and_old_readers_finish() {
     let old = Fixture::new("20261001");
     old.publish();

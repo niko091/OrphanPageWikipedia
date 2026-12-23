@@ -7,7 +7,7 @@ mod publication;
 mod query;
 mod resources;
 use crate::dumps::{self, DumpResult};
-pub use publication::{publish, refresh_registration_cohorts};
+pub use publication::{publish, publish_editorial_copy, refresh_registration_cohorts};
 pub use query::PageQuery;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
@@ -234,10 +234,13 @@ impl Census {
             .as_array()
             .filter(|entries| !entries.is_empty())
             .ok_or("Manifest della raccolta pubblicata mancante")?;
-        if entries
-            .iter()
-            .any(|entry| entry["storage"] != RULE || filename(&entry["file"]).is_err())
-        {
+        if entries.iter().any(|entry| {
+            entry["storage"] != RULE
+                || filename(&entry["file"]).is_err()
+                || entry
+                    .get("explorers")
+                    .is_some_and(|value| !value.is_boolean())
+        }) {
             return Err("Manifest della raccolta pubblicata non valido".into());
         }
         Ok(())
