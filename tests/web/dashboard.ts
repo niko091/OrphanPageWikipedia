@@ -100,6 +100,8 @@ await test('edition labels preserve legacy Wikipedia language codes',()=>{
   assert.equal(editionName('roa-tara','it'),'Tarantino');
   assert.equal(editionName('simple','en'),'Simple English');
   assert.equal(editionName('zh-yue','en'),'Cantonese');
+  assert.equal(editionName('sh','it'),'Serbo-croato');
+  assert.equal(editionName('ksh','en'),'Ripuarian');
   const {languages}=JSON.parse(fs.readFileSync(path.join(root,'config/languages.json'),'utf8')) as {languages:string[]};
   for(const code of languages)for(const locale of ['en','it'] as const) {
     assert.notEqual(editionName(code,locale),code.toUpperCase());
