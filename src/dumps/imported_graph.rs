@@ -218,7 +218,18 @@ pub(super) fn sql_category_parents(
     source: &rusqlite::Connection,
 ) -> DumpResult<std::collections::BTreeMap<String, Vec<String>>> {
     let mut parents = std::collections::BTreeMap::<String, Vec<String>>::new();
-    let mut query = source.prepare("SELECT p.title,COALESCE(t.title,c.title) FROM dump_category c JOIN dump_page p ON p.id=c.source_id LEFT JOIN dump_target t ON t.id=c.target_id WHERE p.ns=14 AND (t.ns=14 OR c.title IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM dump_page h JOIN dump_prop hp ON hp.page_id=h.id WHERE h.ns=14 AND hp.name='hiddencat' AND h.title=COALESCE(t.title,c.title))")?;
+    // Build the hidden-title set once per snapshot. Keep the original
+    // target/title fallback and let NULL labels reach the row validator.
+    let mut query = source.prepare(
+        "SELECT p.title,COALESCE(t.title,c.title)
+         FROM dump_category c JOIN dump_page p ON p.id=c.source_id
+         LEFT JOIN dump_target t ON t.id=c.target_id
+         WHERE p.ns=14 AND (t.ns=14 OR c.title IS NOT NULL)
+           AND COALESCE(COALESCE(t.title,c.title) NOT IN (
+             SELECT h.title FROM dump_prop hp CROSS JOIN dump_page h ON h.id=hp.page_id
+             WHERE hp.name='hiddencat' AND h.ns=14 AND h.title IS NOT NULL
+           ),1)",
+    )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         parents.entry(row.get(0)?).or_default().push(row.get(1)?);
