@@ -591,19 +591,20 @@ pub(super) fn analyze_sql(
         position = 0;
         stage_page_batches(&source, options.batch_size, false, |batch| {
             let choices = categories
-                .classify_batch(batch.iter().map(|p| (p.id, p.categories.clone())).collect())?;
+                .classify_slices(batch.iter().map(|p| (p.id, p.categories.as_slice())))?;
             let mut rows = Vec::with_capacity(batch.len());
-            for (mut page, choice) in batch.into_iter().zip(choices) {
+            for (page, choice) in batch.into_iter().zip(choices) {
                 if ids.get(position) != Some(&page.id) {
                     return Err("Ordine SQL cambiato durante l'export".into());
                 }
-                page.data["categories"] = json!(page.categories);
                 let mut row = crate::observation_row(
                     &page.data,
                     &choice,
                     incoming[position],
                     outgoing[position],
                 )?;
+                row["categories"] =
+                    Value::Array(page.categories.into_iter().map(Value::String).collect());
                 classify_orphan(
                     &mut row,
                     orphan_types

@@ -412,6 +412,13 @@ impl CategoryBatchClassifier {
         &mut self,
         pages: Vec<(i64, Vec<String>)>,
     ) -> Result<Vec<CategoryChoice>, String> {
+        self.classify_slices(pages.iter().map(|(id, labels)| (*id, labels.as_slice())))
+    }
+
+    pub(crate) fn classify_slices<'a>(
+        &mut self,
+        pages: impl ExactSizeIterator<Item = (i64, &'a [String])>,
+    ) -> Result<Vec<CategoryChoice>, String> {
         if self.support_sources != self.total {
             return Err(String::from("Frequenze delle categorie incomplete"));
         }
