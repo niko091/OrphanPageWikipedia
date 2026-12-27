@@ -439,11 +439,13 @@ pub fn combine_censuses(inputs: &[PathBuf], destination: &Path) -> DumpResult<()
                 return Err("Impronta del censimento non valida".into());
             }
             if i == 0 {
-                db.execute_batch("DELETE FROM creators WHERE dataset NOT IN (SELECT file FROM datasets);
+                db.execute_batch(
+                    "DELETE FROM creators WHERE dataset NOT IN (SELECT file FROM datasets);
                    DELETE FROM documents WHERE path NOT IN (
                      SELECT json_extract(entry,'$.summary_file') FROM datasets UNION ALL
                      SELECT json_extract(entry,'$.connections_metadata_file') FROM datasets);
-                   DELETE FROM publication;")?;
+                   DELETE FROM publication;",
+                )?;
                 continue;
             }
             let tx = db.transaction()?;
