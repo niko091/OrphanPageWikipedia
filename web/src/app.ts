@@ -892,12 +892,10 @@ function renderDataset() {
     if(option.value==='articles-desc')option.textContent=t(creatorMode()==='history'?'Più voci attribuite':'Più voci create');
     if(option.value==='articles-asc')option.textContent=t(creatorMode()==='history'?'Meno voci attribuite':'Meno voci create');
   }
-  const orphanRule=data.metadata.orphan_rule;
   const status=$('status')!;
   status.className=data.metadata.demo?'demo':'';
   status.textContent=data.metadata.demo?t('DEMO · Dati sintetici per verificare il sistema. Questi non sono risultati di Wikipedia.'):
-    orphanRule==='eligible_target_zero_mainspace_incoming_v1'?t('La selezione delle orfane richiede zero link entranti da altre pagine del namespace principale ed esclude disambigue, indici di nomi, indici di insiemi, liste di liste e soft redirect riconoscibili nei dump. I link delle note iniziali restano inclusi nel conteggio.'):
-    orphanRule==='mixed_per_language'?t('La definizione di voce orfana varia fra le raccolte dell’aggregato.'):'';
+    data.metadata.orphan_rule==='mixed_per_language'?t('La definizione di voce orfana varia fra le raccolte dell’aggregato.'):'';
   status.hidden=status.textContent==='';
   if(connectionsPage) {renderConnections();return;}
   if(deorphanizePage) {

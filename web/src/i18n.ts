@@ -340,7 +340,6 @@ const translations: Record<string, string> = {
   "Codice lingua non valido": "Invalid language code",
   "Dataset con arricchimento esterno: rigenera i risultati dai dump ufficiali": "Dataset contains external enrichment: regenerate results from the official dumps",
   "DEMO · Dati sintetici per verificare il sistema. Questi non sono risultati di Wikipedia.": "DEMO · Synthetic data for testing. These are not Wikipedia results.",
-  "La selezione delle orfane richiede zero link entranti da altre pagine del namespace principale ed esclude disambigue, indici di nomi, indici di insiemi, liste di liste e soft redirect riconoscibili nei dump. I link delle note iniziali restano inclusi nel conteggio.": "The orphan selection requires zero incoming links from other mainspace pages and excludes disambiguation pages, name indexes, set indexes, lists of lists, and soft redirects identifiable in the dumps. Hatnote links remain in the count.",
   "La definizione di voce orfana varia fra le raccolte dell’aggregato.": "The definition of an orphan article varies across the collections in this aggregate.",
   "Pagine orfane": "Orphan pages",
   "Orfane con creatore attribuito": "Orphans with attributed creator",

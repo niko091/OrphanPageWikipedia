@@ -264,6 +264,38 @@ test('language picker searches names and codes and supports keyboard selection',
   await expect(trigger).toHaveText('Lombard - LMO');
 });
 
+test('dashboard toolbar controls stay aligned across editions and interface languages',async({page,site})=>{
+  for(const [route,ids] of [
+    ['/articles/vec',['dataset','dataset-date','chart-type']],
+    ['/creators/lmo',['dataset','dataset-date','chart-type']],
+    ['/deorphanize/vec',['dataset','llm-provider','profile-username','profile-apply']],
+  ] as const) {
+    await page.setViewportSize({width:1280,height:844});
+    await open(page,site,route);
+    const toolbar=page.locator('.toolbar');
+    const controls=toolbar.locator(ids.map(id=>`#${id}`).join(','));
+    for (const width of [1280,390]) {
+      await page.setViewportSize({width,height:844});
+      for (const theme of ['light','dark']) {
+        await page.locator('#ui-language-toggle').click();
+        await page.locator('html').evaluate((node,value)=>{node.dataset.theme=value;},theme);
+        const bounds=await controls.evaluateAll(nodes=>nodes.map(node=>{
+          const {top,right,bottom,height}=node.getBoundingClientRect();
+          return {top,right,bottom,height};
+        }));
+        expect(bounds).toHaveLength(ids.length);
+        const {height,bottom}=bounds[0];
+        expect(height).toBeGreaterThanOrEqual(36);
+        for (const box of bounds) {
+          expect(Math.abs(box.height-height)).toBeLessThanOrEqual(1);
+          expect(box.right).toBeLessThanOrEqual(width);
+          if (width===1280) expect(Math.abs(box.bottom-bottom)).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  }
+});
+
 test('article chart references stay readable in both languages and themes',async({page,site},testInfo)=>{
   await open(page,site,'/articles/vec');
   for(const width of [1280,390])for(const theme of ['light','dark']) {
