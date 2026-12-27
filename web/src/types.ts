@@ -55,6 +55,7 @@ export interface Dataset {
 }
 export interface ManifestEntry {
   storage?: 'relational_census_v1';
+  explorers?: boolean;
   language: string; file: string; date: string; published_at?: string; kind?: string; demo?: boolean;
   summary_file: string;
   cards_dir?: string; connections_dir?: string; connections_metadata_file?: string; profile_topics_dir?: string;
@@ -231,7 +232,7 @@ export interface UIElements {
   'creator_tenure_days-note': HTMLElement;
   'creators-empty': HTMLElement;
   'creators-link': HTMLAnchorElement;
-  'dataset': HTMLSelectElement;
+  'dataset': HTMLButtonElement;
   'dataset-date': HTMLSelectElement;
   'deorphanize-link': HTMLAnchorElement;
   'features-paper': HTMLElement;

@@ -6,6 +6,7 @@ export function validateManifest(value: unknown): ManifestEntry[] {
   const languages=new Set<string>(),files=new Set<string>();
   for(const entry of value) {
     if(!isRecord(entry)||entry.storage!=='relational_census_v1'||typeof entry.language!=='string'||
+      (entry.explorers!==undefined&&typeof entry.explorers!=='boolean')||
       !/^[a-z][a-z0-9-]{0,19}$/.test(entry.language)||languages.has(entry.language)||
       typeof entry.file!=='string'||!/^[a-zA-Z0-9_.-]+\.json$/.test(entry.file)||files.has(entry.file)||
       typeof entry.date!=='string'||!Number.isFinite(Date.parse(entry.date))||

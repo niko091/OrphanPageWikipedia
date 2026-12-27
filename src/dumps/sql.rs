@@ -888,9 +888,19 @@ pub fn import_graph(
             let cache_pages = (ceiling / 3 / 4096).clamp(1, u64::from(u32::MAX - 1)) as u32;
             build_links(&connection, &link_identity, 1_000_000, cache_pages)
         })?;
+        crate::runtime::check_cancelled()?;
+        // Both category passes exclude the same exact titles. Materialize them
+        // once on this private connection instead of joining props for every link.
+        connection.execute_batch(
+            "CREATE TEMP TABLE hidden_categories(title TEXT PRIMARY KEY) WITHOUT ROWID;
+            INSERT OR IGNORE INTO hidden_categories(title)
+            SELECT h.title FROM dump_page h JOIN dump_prop hp ON hp.page_id=h.id
+            WHERE h.ns=14 AND hp.name='hiddencat';",
+        )?;
+        crate::runtime::check_cancelled()?;
         connection.execute_batch("INSERT INTO categories SELECT c.source_id,COALESCE(t.title,c.title) FROM dump_category c LEFT JOIN dump_target t ON t.id=c.target_id
         JOIN dump_page p ON p.id=c.source_id WHERE p.ns=0 AND p.redirect=0 AND (t.ns=14 OR c.title IS NOT NULL)
-        AND NOT EXISTS (SELECT 1 FROM dump_page h JOIN dump_prop hp ON hp.page_id=h.id WHERE h.ns=14 AND hp.name='hiddencat' AND h.title=COALESCE(t.title,c.title));")?;
+        AND NOT EXISTS (SELECT 1 FROM temp.hidden_categories h WHERE h.title=COALESCE(t.title,c.title));")?;
         let redirects = connection
             .prepare(
                 "SELECT p.title,r.title FROM dump_redirect r JOIN dump_page p ON p.id=r.page_id
@@ -901,15 +911,17 @@ pub fn import_graph(
             })?
             .collect::<Result<indexmap::IndexMap<_, _>, _>>()?;
         let mut parents = indexmap::IndexMap::<String, Vec<String>>::new();
+        crate::runtime::check_cancelled()?;
         {
             let mut query = connection.prepare("SELECT p.title,COALESCE(t.title,c.title) FROM dump_category c JOIN dump_page p ON p.id=c.source_id
             LEFT JOIN dump_target t ON t.id=c.target_id WHERE p.ns=14 AND (t.ns=14 OR c.title IS NOT NULL)
-            AND NOT EXISTS (SELECT 1 FROM dump_page h JOIN dump_prop hp ON hp.page_id=h.id WHERE h.ns=14 AND hp.name='hiddencat' AND h.title=COALESCE(t.title,c.title))")?;
+            AND NOT EXISTS (SELECT 1 FROM temp.hidden_categories h WHERE h.title=COALESCE(t.title,c.title))")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 parents.entry(row.get(0)?).or_default().push(row.get(1)?);
             }
         }
+        connection.execute_batch("DROP TABLE temp.hidden_categories;")?;
         crate::runtime::phase("sql.relation_indexes", || finish_relations(&connection))?;
         let start = format!(
             "{}-{}-{}T00:00:00+00:00",

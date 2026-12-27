@@ -241,15 +241,16 @@ pub fn stage_comparison_graph(
         let ids = records.iter().map(|r| r.0).collect::<Vec<_>>();
         let (mapping, ambiguous) =
             crate::unique_items(&records.iter().map(|r| r.2.clone()).collect::<Vec<_>>());
+        let mut insert_item = transaction.prepare("INSERT INTO items VALUES(?,?,?)")?;
         for (item, position) in &mapping {
-            transaction.execute(
-                "INSERT INTO items VALUES(?,?,?)",
-                params![language, item, ids[*position]],
-            )?;
+            insert_item.execute(params![language, item, ids[*position]])?;
         }
+        drop(insert_item);
+        let mut insert_ambiguous = transaction.prepare("INSERT INTO ambiguous VALUES(?,?)")?;
         for item in ambiguous {
-            transaction.execute("INSERT INTO ambiguous VALUES(?,?)", params![language, item])?;
+            insert_ambiguous.execute(params![language, item])?;
         }
+        drop(insert_ambiguous);
         let (incoming, outgoing) = if let Some(degrees) = degrees {
             if degrees.ids != ids {
                 return Err("Ordine del censimento cambiato".into());
@@ -314,7 +315,7 @@ pub fn stage_comparison_graph(
 #[cfg(feature = "cli")]
 pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
     format!(
-        "SELECT p.id,lp.id,lp.title,lp.outgoing,ti.language,bp.id,bp.title,bt.id,bt.title
+        "SELECT p.id,lp.id,ti.language,bp.id,bt.id
         FROM pages p
         CROSS JOIN items ti ON ti.item=p.item AND ti.language!=p.language
         CROSS JOIN edges e ON e.language=ti.language AND e.target=ti.id
@@ -324,8 +325,7 @@ pub(super) fn comparison_edge_query(ids: &str, references: &str) -> String {
         CROSS JOIN pages bp ON bp.language=si.language AND bp.id=si.id
         CROSS JOIN pages bt ON bt.language=ti.language AND bt.id=ti.id
         WHERE p.language=? AND p.id IN ({ids}) AND li.id!=p.id
-          AND lp.source_eligible=1 AND bp.source_eligible=1 AND bt.target_eligible=1 {references}
-        ORDER BY p.id,lp.outgoing!=0,lp.title,lp.id,ti.language"
+          AND lp.source_eligible=1 AND bp.source_eligible=1 AND bt.target_eligible=1 {references}"
     )
 }
 
@@ -669,7 +669,7 @@ impl MatchPlan {
         range: (i64, i64),
         source: MatchSource,
     ) -> DumpResult<()> {
-        use rusqlite::{params, OptionalExtension};
+        use rusqlite::params;
         use serde_json::{json, Value};
         use std::collections::BTreeMap;
         let Self {
@@ -685,43 +685,45 @@ impl MatchPlan {
                 continue;
             }
             let identity = &identities[language];
-            let mut references = Vec::new();
-            for (other, reference) in identities {
-                if other == language {
-                    continue;
-                }
-                let prior = if shard {
-                    None
-                } else {
-                    connection
-                        .query_row(
-                            "SELECT local_identity,reference_identity FROM comparison_pairs
-                         WHERE language=? AND reference=?",
-                            params![language, other],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                        )
-                        .optional()?
-                };
-                if !prior.is_some_and(|(local, remote)| local == *identity && remote == *reference)
-                {
-                    references.push(other.as_str());
-                }
-            }
+            let references = if shard {
+                identities
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|other| *other != language)
+                    .collect::<Vec<_>>()
+            } else {
+                let mut saved_query = connection.prepare_cached(
+                    "SELECT reference,reference_identity FROM comparison_pairs
+                     WHERE language=? AND local_identity=?",
+                )?;
+                let saved = saved_query
+                    .query_map(params![language, identity], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?;
+                identities
+                    .iter()
+                    .filter(|(other, reference)| {
+                        *other != language && saved.get(*other) != Some(*reference)
+                    })
+                    .map(|(other, _)| other.as_str())
+                    .collect::<Vec<_>>()
+            };
             if references.is_empty() {
                 continue;
             }
             let transaction = connection.transaction()?;
             if !shard {
+                let mut delete_matches = transaction
+                    .prepare("DELETE FROM comparison_matches WHERE language=? AND reference=?")?;
+                let mut delete_pairs = transaction
+                    .prepare("DELETE FROM comparison_pairs WHERE language=? AND reference=?")?;
                 for other in &references {
-                    transaction.execute(
-                        "DELETE FROM comparison_matches WHERE language=? AND reference=?",
-                        params![language, other],
-                    )?;
-                    transaction.execute(
-                        "DELETE FROM comparison_pairs WHERE language=? AND reference=?",
-                        params![language, other],
-                    )?;
+                    delete_matches.execute(params![language, other])?;
+                    delete_pairs.execute(params![language, other])?;
                 }
+                drop(delete_matches);
+                drop(delete_pairs);
             }
             let placeholders = std::iter::repeat_n("?", references.len())
                 .collect::<Vec<_>>()
@@ -740,11 +742,11 @@ impl MatchPlan {
                 while let Some(row) = rows.next()? {
                     insert.execute(params![
                         language,
-                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(2)?,
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(7)?
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?
                     ])?;
                     count += 1;
                 }
@@ -752,11 +754,10 @@ impl MatchPlan {
             })?;
             drop(insert);
             if range.0 == 0 {
+                let mut insert_pair =
+                    transaction.prepare("INSERT INTO comparison_pairs VALUES(?,?,?,?)")?;
                 for other in references {
-                    transaction.execute(
-                        "INSERT INTO comparison_pairs VALUES(?,?,?,?)",
-                        params![language, other, identity, identities[other]],
-                    )?;
+                    insert_pair.execute(params![language, other, identity, identities[other]])?;
                 }
             }
             transaction.commit()?;

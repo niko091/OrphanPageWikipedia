@@ -228,7 +228,15 @@ pub(crate) fn command() -> Command {
         .subcommands([
             Command::new("dashboard").about("Verifica la raccolta o prepara la dashboard")
                 .arg(path_option("data-dir", "web/data"))
-                .arg(option("collection-database").help("Database SQLite da pubblicare dagli export approvati o da aggiornare con --refresh-registration-cohorts"))
+                .arg(option("collection-database").help("Database SQLite da pubblicare, aggiornare o usare come origine per --editorial-copy"))
+                .arg(option("combine-censuses").num_args(2..).requires("collection-database").conflicts_with_all(["editorial-catalog","editorial-copy","refresh-registration-cohorts"])
+                    .help("Riunisce censimenti completi di edizioni disgiunte delle stesse release in un nuovo database"))
+                .arg(option("editorial-catalog").requires("member").conflicts_with_all(["collection-database","editorial-copy","refresh-registration-cohorts"])
+                    .help("Crea un indice di consultazione per copie editoriali di edizioni disgiunte"))
+                .arg(option("member").num_args(2).action(ArgAction::Append).requires("editorial-catalog")
+                    .value_names(["CENSUS","COPY"]).help("Censimento completo e copia editoriale nella cartella del catalogo, ripetibile"))
+                .arg(option("editorial-copy").conflicts_with("refresh-registration-cohorts")
+                    .help("Crea una copia SQLite per il sito con report e dati editoriali"))
                 .arg(Arg::new("refresh-registration-cohorts").long("refresh-registration-cohorts").action(ArgAction::SetTrue)
                     .help("Ricalcola i lustri di registrazione dai dati della raccolta SQLite locale")),
             content, quality, refresh, downloads, imported, history, compare, topics, analyze, serve, pipeline, benchmark,
