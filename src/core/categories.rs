@@ -110,6 +110,9 @@ struct CategoryHierarchy {
     component: HashMap<String, usize>,
     parents: Vec<Vec<usize>>,
     height: Vec<usize>,
+    visited: Vec<u32>,
+    generation: u32,
+    pending: Vec<usize>,
 }
 
 impl CategoryHierarchy {
@@ -193,12 +196,15 @@ impl CategoryHierarchy {
         }
         Ok(Self {
             component: names,
+            visited: vec![0; dag.len()],
+            generation: 0,
+            pending: Vec::new(),
             parents: dag,
             height,
         })
     }
 
-    fn broader<'a>(&self, candidates: &HashSet<&'a str>) -> HashSet<&'a str> {
+    fn broader<'a>(&mut self, candidates: &HashSet<&'a str>) -> HashSet<&'a str> {
         let ids = candidates
             .iter()
             .filter_map(|&name| self.component.get(name).map(|&id| (name, id)))
@@ -210,20 +216,29 @@ impl CategoryHierarchy {
         // Start one edge above each candidate. Every visited component is
         // strictly broader than at least one candidate. Heights decrease along
         // every edge, so ancestors below the minimum cannot match this page.
-        let mut pending = Vec::new();
+        // A generation per page avoids hashing every ancestor or clearing
+        // the entire component array between pages.
+        if self.generation == u32::MAX {
+            self.visited.fill(0);
+            self.generation = 0;
+        }
+        self.generation += 1;
         for &(_, id) in &ids {
             if self.height[id] > minimum {
-                pending.extend_from_slice(&self.parents[id]);
+                self.pending.extend_from_slice(&self.parents[id]);
             }
         }
-        let mut visited = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if self.height[id] >= minimum && visited.insert(id) && self.height[id] > minimum {
-                pending.extend_from_slice(&self.parents[id]);
+        while let Some(id) = self.pending.pop() {
+            if self.height[id] < minimum || self.visited[id] == self.generation {
+                continue;
+            }
+            self.visited[id] = self.generation;
+            if self.height[id] > minimum {
+                self.pending.extend_from_slice(&self.parents[id]);
             }
         }
         for (name, id) in ids {
-            if visited.contains(&id) {
+            if self.visited[id] == self.generation {
                 broader.insert(name);
             }
         }
@@ -409,7 +424,7 @@ impl CategoryBatchClassifier {
                 .collect::<HashSet<_>>();
             let broader = if candidates.len() < 2 {
                 HashSet::new()
-            } else if let Some(hierarchy) = &self.hierarchy {
+            } else if let Some(hierarchy) = &mut self.hierarchy {
                 hierarchy.broader(&candidates)
             } else {
                 let mut ancestors = HashMap::new();
