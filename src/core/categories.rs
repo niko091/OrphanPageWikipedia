@@ -108,7 +108,8 @@ struct CachedAncestors {
 // of repeatedly materializing the same transitive closures for every page.
 struct CategoryHierarchy {
     component: HashMap<String, usize>,
-    parents: Vec<Vec<usize>>,
+    parent_offsets: Vec<usize>,
+    parent_ids: Vec<usize>,
     height: Vec<usize>,
     visited: Vec<u32>,
     generation: u32,
@@ -163,7 +164,10 @@ impl CategoryHierarchy {
         }
         drop(children);
         let mut assigned = vec![usize::MAX; n];
-        let mut dag = Vec::new();
+        // Components are completed in topological order. Store each sorted
+        // parent list in one flat array, including empty ranges for roots.
+        let mut parent_offsets = vec![0];
+        let mut parent_ids = Vec::new();
         let mut height = Vec::new();
         let mut pending = Vec::new();
         for start in order.into_iter().rev() {
@@ -172,7 +176,7 @@ impl CategoryHierarchy {
             if assigned[start] != usize::MAX {
                 continue;
             }
-            let component = dag.len();
+            let component = height.len();
             assigned[start] = component;
             pending.push(start);
             let mut links = Vec::new();
@@ -189,17 +193,19 @@ impl CategoryHierarchy {
             links.sort_unstable();
             links.dedup();
             height.push(links.iter().map(|&id| height[id] + 1).max().unwrap_or(0));
-            dag.push(links);
+            parent_ids.extend(links);
+            parent_offsets.push(parent_ids.len());
         }
         for id in names.values_mut() {
             *id = assigned[*id];
         }
         Ok(Self {
             component: names,
-            visited: vec![0; dag.len()],
+            visited: vec![0; height.len()],
             generation: 0,
             pending: Vec::new(),
-            parents: dag,
+            parent_offsets,
+            parent_ids,
             height,
         })
     }
@@ -213,9 +219,9 @@ impl CategoryHierarchy {
         let Some(minimum) = ids.iter().map(|&(_, id)| self.height[id]).min() else {
             return broader;
         };
-        // Start one edge above each candidate. Every visited component is
-        // strictly broader than at least one candidate. Heights decrease along
-        // every edge, so ancestors below the minimum cannot match this page.
+        // Mark only parents, never the seed itself. Components in the same
+        // cycle remain peers. Heights decrease along every edge, so parents
+        // at the minimum candidate height need no further expansion.
         // A generation per page avoids hashing every ancestor or clearing
         // the entire component array between pages.
         if self.generation == u32::MAX {
@@ -225,16 +231,18 @@ impl CategoryHierarchy {
         self.generation += 1;
         for &(_, id) in &ids {
             if self.height[id] > minimum {
-                self.pending.extend_from_slice(&self.parents[id]);
+                self.pending.push(id);
             }
         }
         while let Some(id) = self.pending.pop() {
-            if self.height[id] < minimum || self.visited[id] == self.generation {
-                continue;
-            }
-            self.visited[id] = self.generation;
-            if self.height[id] > minimum {
-                self.pending.extend_from_slice(&self.parents[id]);
+            for &parent in &self.parent_ids[self.parent_offsets[id]..self.parent_offsets[id + 1]] {
+                if self.visited[parent] == self.generation {
+                    continue;
+                }
+                self.visited[parent] = self.generation;
+                if self.height[parent] > minimum {
+                    self.pending.push(parent);
+                }
             }
         }
         for (name, id) in ids {
