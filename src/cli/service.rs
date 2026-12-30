@@ -47,9 +47,10 @@ impl Invocation {
                 .ok_or("Raccolte mancanti")?
                 .map(|p| self.root.join(p))
                 .collect::<Vec<_>>();
-            let pairs = paths
-                .chunks_exact(2)
-                .map(|p| (p[0].clone(), p[1].clone()))
+            let (members, _) = paths.as_chunks::<2>();
+            let pairs = members
+                .iter()
+                .map(|[source, copy]| (source.clone(), copy.clone()))
                 .collect::<Vec<_>>();
             orphanwiki::store::publish_editorial_catalog(&pairs, &self.root.join(path))
                 .map_err(|error| error.to_string())?;
