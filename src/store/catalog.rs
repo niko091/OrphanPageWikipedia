@@ -176,7 +176,7 @@ pub fn publish_editorial_catalog(
             )?;
             summary.add_observation(&page, Some(lang))?;
             *counts.entry(lang.to_owned()).or_insert(0u64) += 1;
-            if summary.len() % 500000 == 0 {
+            if summary.len().is_multiple_of(500_000) {
                 eprintln!("{} pagine", summary.len())
             }
             Ok(())
