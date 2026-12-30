@@ -597,9 +597,11 @@ fn mention_replay_filters_sources_preserves_partition_precedence_and_checks_ever
         let mut last = None;
         dumps::scan_editorial_content(
             manifest,
-            "vec",
-            "vecwiki",
-            "2026-10-01",
+            dumps::EditorialContentSource {
+                language: "vec",
+                database: "vecwiki",
+                release: "2026-10-01",
+            },
             true,
             &[2],
             |text| text.to_uppercase(),

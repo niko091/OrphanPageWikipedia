@@ -135,8 +135,8 @@ pub fn stage_comparison_graph(
                 let mut insert = transaction.prepare("INSERT INTO edges VALUES(?,?,?)")?;
                 for batch in receive {
                     crate::runtime::check_cancelled()?;
-                    let mut groups = batch.chunks_exact(BLOCK);
-                    for group in &mut groups {
+                    let (groups, remainder) = batch.as_chunks::<BLOCK>();
+                    for group in groups {
                         bulk.raw_bind_parameter(1, language)?;
                         for (i, (target, source)) in group.iter().enumerate() {
                             bulk.raw_bind_parameter(2 * i + 2, target)?;
@@ -144,7 +144,7 @@ pub fn stage_comparison_graph(
                         }
                         bulk.raw_execute()?;
                     }
-                    for (target, source) in groups.remainder() {
+                    for (target, source) in remainder {
                         insert.execute(params![language, target, source])?;
                     }
                 }

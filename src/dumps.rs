@@ -18,9 +18,9 @@ pub use history::{import_history, HistoryOptions};
 mod quality;
 #[cfg(feature = "cli")]
 pub use quality::infer_quality;
-#[cfg(feature = "cli")]
-pub(crate) use quality::scan_editorial_content;
 pub use quality::QualityExtractor;
+#[cfg(feature = "cli")]
+pub(crate) use quality::{scan_editorial_content, EditorialContentSource};
 #[cfg(feature = "cli")]
 mod download;
 #[cfg(feature = "cli")]

@@ -926,18 +926,28 @@ pub fn infer_quality(
     })
 }
 
+#[cfg(feature = "cli")]
+pub(crate) struct EditorialContentSource<'a> {
+    pub language: &'a str,
+    pub database: &'a str,
+    pub release: &'a str,
+}
+
 /// Replay the verified current-content partitions without fetching or saving text.
 #[cfg(feature = "cli")]
 pub(crate) fn scan_editorial_content(
     manifest: &serde_json::Value,
-    language: &str,
-    database: &str,
-    release: &str,
+    source: EditorialContentSource<'_>,
     required: bool,
     sources: &[i64],
     prepare: impl Fn(&str) -> String + Sync,
     mut visit: impl FnMut(i64, i64, &str) -> DumpResult<()>,
 ) -> DumpResult<()> {
+    let EditorialContentSource {
+        language,
+        database,
+        release,
+    } = source;
     if manifest["language"] != language
         || manifest["content_release"] != release
         || manifest["database"] != database

@@ -1021,11 +1021,13 @@ fn annotate_local_mentions(db: &Connection, language: &str, required: bool) -> D
         .collect::<Result<Vec<_>, _>>()?;
     dumps::scan_editorial_content(
         &serde_json::from_str(&manifest)?,
-        language,
-        &crate::wiki_database(language, metadata["database"].as_str())?,
-        metadata["quality"]["content_release"]
-            .as_str()
-            .ok_or("Release XML mancante")?,
+        dumps::EditorialContentSource {
+            language,
+            database: &crate::wiki_database(language, metadata["database"].as_str())?,
+            release: metadata["quality"]["content_release"]
+                .as_str()
+                .ok_or("Release XML mancante")?,
+        },
         required,
         &sources,
         |text| editorial_body(text, &syntax),
